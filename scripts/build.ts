@@ -1,0 +1,305 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const root = resolve(import.meta.dir, "..");
+const distDir = resolve(root, "dist");
+mkdirSync(distDir, { recursive: true });
+
+const playerCss = readFileSync(resolve(root, "src/bunkai-player.css"), "utf8");
+
+// Inline CSS text safely inside Bun.build so both IIFE and ESM bundles embed Shadow DOM CSS verbatim.
+const cssTextPlugin = {
+  name: "inline-css-text",
+  setup(build: any) {
+    build.onLoad({ filter: /bunkai-player\.css$/ }, () => ({
+      contents: `export default ${JSON.stringify(playerCss)};`,
+      loader: "js",
+    }));
+  },
+};
+
+// 1. IIFE bundle for <script> / jsDelivr / unpkg CDN (zero top-level exports)
+const iifeBuild = await Bun.build({
+  entrypoints: [resolve(root, "src/bunkai-player.ts")],
+  format: "iife",
+  minify: true,
+  target: "browser",
+  plugins: [cssTextPlugin],
+});
+if (!iifeBuild.success) {
+  for (const log of iifeBuild.logs) console.error(log);
+  process.exit(1);
+}
+const iifeJs = await iifeBuild.outputs[0].text();
+if (/^export\s/m.test(iifeJs)) {
+  console.error("ERROR: IIFE bundle contains top-level export!");
+  process.exit(1);
+}
+writeFileSync(resolve(distDir, "bunkai-player.js"), iifeJs, "utf8");
+
+// 2. ESM bundle for import { BunkaiPlayer } from "bunkai-player" (React / Next.js / Vue / Vite)
+const esmBuild = await Bun.build({
+  entrypoints: [resolve(root, "src/index.ts")],
+  format: "esm",
+  minify: true,
+  target: "browser",
+  plugins: [cssTextPlugin],
+});
+if (!esmBuild.success) {
+  for (const log of esmBuild.logs) console.error(log);
+  process.exit(1);
+}
+const esmJs = await esmBuild.outputs[0].text();
+if (Buffer.byteLength(esmJs, "utf8") < 200 * 1024) {
+  console.error(`ERROR: ESM bundle unexpectedly small (${esmJs.length} chars) — possible tree-shake bug!`);
+  process.exit(1);
+}
+writeFileSync(resolve(distDir, "bunkai-player.esm.js"), esmJs, "utf8");
+
+// 3. Standalone iframe embed page
+const embedHtml = readFileSync(resolve(root, "src/embed.html"), "utf8");
+writeFileSync(resolve(distDir, "embed.html"), embedHtml, "utf8");
+
+// 4. Complete TypeScript definitions (including JSX <bunkai-player> & Window.BunkaiPlayer)
+const dts = `// Type definitions for bunkai-player 1.0.0
+
+export interface BunkaiChapter {
+  id: number;
+  title: string;
+  start: number;
+  end: number;
+}
+
+export interface BunkaiFontMeta {
+  file_name: string;
+  family: string;
+  uri: string;
+  mime_type: string;
+}
+
+export interface BunkaiLogoOverlay {
+  uri: string;
+  position: "top-left" | "top-right" | "bottom-left" | "bottom-right" | string;
+  opacity?: number;
+  size_px?: number;
+  href?: string;
+}
+
+export interface BunkaiPgsCue {
+  start: number;
+  end: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  uri: string;
+}
+
+export interface BunkaiPgsManifest {
+  format: string;
+  canvas_width: number;
+  canvas_height: number;
+  cues: BunkaiPgsCue[];
+}
+
+export interface BunkaiCatalogEntry {
+  prefix: string;
+  title: string;
+  duration: number;
+  video_codec?: string;
+  resolutions?: string[];
+  audio_count?: number;
+  subtitle_count?: number;
+  master_key: string;
+  metadata_key?: string;
+  poster_key?: string;
+}
+
+export interface BunkaiMetadata {
+  title: string;
+  duration: number;
+  fps?: number;
+  video_codec: string;
+  encoder_used: string;
+  segment_duration: number;
+  resolutions: {
+    id: string;
+    label: string;
+    width: number;
+    height: number;
+    bitrate_kbps: number;
+    codec: string;
+    playlist: string;
+  }[];
+  audio_tracks: {
+    id: string;
+    name: string;
+    language: string;
+    codec: string;
+    channels: number;
+    bitrate_kbps: number;
+    is_default: boolean;
+    playlist: string;
+  }[];
+  subtitle_tracks: {
+    id: string;
+    name: string;
+    language: string;
+    format: string;
+    is_default: boolean;
+    is_forced: boolean;
+    uri: string;
+    playlist: string;
+    ass_uri?: string;
+    pgs_uri?: string;
+  }[];
+  chapters: BunkaiChapter[];
+  skip_intro?: { start: number; end: number };
+  skip_outro?: { start: number; end: number };
+  thumbnails_vtt?: string;
+  fonts?: BunkaiFontMeta[];
+  encrypted_aes128?: boolean;
+  stealth_mode?: boolean;
+  dynamic_stealth_v2?: boolean;
+  poster?: string;
+  logo_overlay?: BunkaiLogoOverlay;
+  forensic_watermark?: string;
+}
+
+export interface BunkaiPlayerOptions {
+  src: string;
+  metadataUrl?: string;
+  autoplay?: boolean;
+  muted?: boolean;
+  start?: number;
+  poster?: string;
+  accent?: string;
+  fill?: boolean;
+  authToken?: string;
+  authHeader?: string;
+  withCredentials?: boolean;
+  keyGateway?: string;
+  gatewayToken?: string;
+  epKey?: string;
+  streamPrefix?: string;
+  logoSrc?: string;
+  logoPosition?: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+  logoOpacity?: number;
+  logoSize?: number;
+  logoHref?: string;
+  logoOverlay?: BunkaiLogoOverlay;
+  watermark?: string;
+  watermarkOpacity?: number;
+  catalogUrl?: string;
+  sessionEndpoint?: string;
+  nextSrc?: string;
+  nextTitle?: string;
+  analyticsUrl?: string;
+}
+
+export interface StealthLoaderOptions {
+  keyGateway?: string;
+  streamPrefix?: string;
+  authToken?: string;
+  gatewayToken?: string;
+  epKey?: string;
+  applyAuthToUrl?: (url: string) => string;
+  onStealthDetected?: (version?: 1 | 2) => void;
+}
+
+export declare class BunkaiPlayerElement extends HTMLElement {
+  static observedAttributes: string[];
+  load(src: string, metadataUrl?: string): Promise<void>;
+  play(): Promise<void> | undefined;
+  pause(): void;
+  togglePlay(): void;
+  seek(sec: number): void;
+  stepFrame(dir: -1 | 1): void;
+  setLoopA(): void;
+  setLoopB(): void;
+  clearAbLoop(): void;
+  setAspectMode(mode: "fit" | "fill" | "16:9" | "21:9" | "4:3"): void;
+  toggleTheater(): void;
+  triggerCast(): Promise<void>;
+  captureScreenshot(): Promise<void>;
+  setNextEpisode(src: string, title: string): void;
+  setAmbientEnabled(enabled: boolean): void;
+  setLogoOverlay(cfg: BunkaiLogoOverlay | null): void;
+  setWatermark(text: string): void;
+  cycleWatermarkPosition(): void;
+  loadCatalogFromUrl(url: string): Promise<void>;
+  setCatalog(items: BunkaiCatalogEntry[], baseUrl: string): void;
+  loadExternalSubtitleFile(file: File): Promise<void>;
+  getMetadata(): BunkaiMetadata | null;
+  setMenu(next: string | null): void;
+}
+
+export declare const BunkaiPlayer: {
+  mount(container: HTMLElement | string, opts: BunkaiPlayerOptions): BunkaiPlayerElement;
+};
+
+export declare function installMseHookGuard(): void;
+export declare function isMseTampered(): boolean;
+export declare function createBunkaiHlsLoader(
+  HlsClass: any,
+  getOpts?: () => StealthLoaderOptions
+): any;
+
+declare global {
+  interface Window {
+    BunkaiPlayer: typeof BunkaiPlayer;
+  }
+  interface HTMLElementTagNameMap {
+    "bunkai-player": BunkaiPlayerElement;
+  }
+  namespace JSX {
+    interface IntrinsicElements {
+      "bunkai-player": {
+        ref?: any;
+        id?: string;
+        class?: string;
+        className?: string;
+        style?: any;
+        src?: string;
+        metadata?: string;
+        autoplay?: string | boolean;
+        muted?: string | boolean;
+        start?: string | number;
+        poster?: string;
+        accent?: string;
+        fill?: string | boolean;
+        "auth-token"?: string;
+        "auth-header"?: string;
+        "with-credentials"?: string | boolean;
+        "key-gateway"?: string;
+        "gateway-token"?: string;
+        "ep-key"?: string;
+        "stream-prefix"?: string;
+        "logo-src"?: string;
+        "logo-position"?: "top-left" | "top-right" | "bottom-left" | "bottom-right" | string;
+        "logo-opacity"?: string | number;
+        "logo-size"?: string | number;
+        "logo-href"?: string;
+        watermark?: string;
+        "watermark-opacity"?: string | number;
+        "catalog-url"?: string;
+        "session-endpoint"?: string;
+        "next-src"?: string;
+        "next-title"?: string;
+        "analytics-url"?: string;
+        theater?: string | boolean;
+        [key: string]: any;
+      };
+    }
+  }
+}
+`;
+writeFileSync(resolve(distDir, "bunkai-player.d.ts"), dts, "utf8");
+
+console.log(
+  `Built bunkai-player dist:\n` +
+    `  dist/bunkai-player.js     : ${(Buffer.byteLength(iifeJs, "utf8") / 1024).toFixed(1)} KB (IIFE, 0 top-level exports)\n` +
+    `  dist/bunkai-player.esm.js : ${(Buffer.byteLength(esmJs, "utf8") / 1024).toFixed(1)} KB (ESM)\n` +
+    `  dist/bunkai-player.d.ts   : ${(Buffer.byteLength(dts, "utf8") / 1024).toFixed(1)} KB (TypeScript)\n` +
+    `  dist/embed.html           : ${(Buffer.byteLength(embedHtml, "utf8") / 1024).toFixed(1)} KB (iframe)`
+);

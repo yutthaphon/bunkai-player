@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BunkaiHLS Embed Player</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #000;
+        overflow: hidden;
+      }
+      bunkai-player {
+        width: 100%;
+        height: 100%;
+        --bunkai-radius: 0px;
+      }
+    </style>
+  </head>
+  <body>
+    <bunkai-player id="player" fill></bunkai-player>
+    <script src="./bunkai-player.js"></script>
+    <script>
+      (async function () {
+        const player = document.getElementById("player");
+        const params = new URLSearchParams(location.search);
+        const hasGateway = Boolean(params.get("key_gateway"));
+        const mapAttr = {
+          accent: "accent",
+          poster: "poster",
+          start: "start",
+          token: hasGateway ? "gateway-token" : "auth-token",
+          ep_key: "ep-key",
+          auth_header: "auth-header",
+          credentials: "with-credentials",
+          key_gateway: "key-gateway",
+          prefix: "stream-prefix",
+          logo: "logo-src",
+          logo_pos: "logo-position",
+          logo_opacity: "logo-opacity",
+          logo_size: "logo-size",
+          wm: "watermark",
+          catalog: "catalog-url",
+          session_api: "session-endpoint",
+          next_src: "next-src",
+          next_title: "next-title",
+          analytics: "analytics-url",
+        };
+        for (const [k, attr] of Object.entries(mapAttr)) {
+          const val = params.get(k);
+          if (val !== null && val !== "") player.setAttribute(attr, val);
+        }
+        if (params.get("muted") === "1" || params.get("muted") === "true") {
+          player.setAttribute("muted", "true");
+        }
+        if (params.get("autoplay") === "1" || params.get("autoplay") === "true") {
+          player.setAttribute("autoplay", "true");
+        }
+
+        let src = params.get("src") || "";
+        if (!src) {
+          const bucket = (params.get("bucket") || location.origin + location.pathname.replace(/\/[^/]*$/, "")).replace(/\/+$/, "");
+          const prefix = (params.get("prefix") || "").replace(/^\/+|\/+$/g, "");
+          if (prefix) {
+            src = bucket + "/" + prefix + "/master.m3u8";
+          } else {
+            try {
+              const r = await fetch(bucket + "/catalog.json?t=" + Date.now(), { mode: "cors" });
+              if (r.ok) {
+                const cat = await r.json();
+                if (cat && Array.isArray(cat.items) && cat.items[0]?.master_key) {
+                  src = bucket + "/" + cat.items[0].master_key.replace(/^\/+/, "");
+                }
+              }
+            } catch {}
+            if (!src) src = bucket + "/master.m3u8";
+          }
+        }
+        player.setAttribute("src", src);
+
+        const bridgeEvents = [
+          "bunkai:state",
+          "bunkai:metadata",
+          "bunkai:play",
+          "bunkai:pause",
+          "bunkai:seeked",
+          "bunkai:ended",
+          "bunkai:milestone",
+          "bunkai:quality",
+          "bunkai:track",
+          "bunkai:theater",
+          "bunkai:next",
+          "bunkai:ambient",
+          "bunkai:screenshot",
+        ];
+        for (const evName of bridgeEvents) {
+          player.addEventListener(evName, function (ev) {
+            if (window.parent && window.parent !== window) {
+              const payload = evName === "bunkai:metadata"
+                ? { type: evName, meta: ev.detail }
+                : evName === "bunkai:state"
+                ? { type: evName, ...ev.detail }
+                : { type: evName, detail: ev.detail };
+              window.parent.postMessage(payload, "*");
+            }
+          });
+        }
+
+        window.addEventListener("message", function (ev) {
+          const msg = ev.data;
+          if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+          if (msg.type === "bunkai:seek" && typeof msg.time === "number") {
+            player.seek(msg.time);
+          } else if (msg.type === "bunkai:play") {
+            void player.play();
+          } else if (msg.type === "bunkai:pause") {
+            player.pause();
+          } else if (msg.type === "bunkai:load" && typeof msg.src === "string") {
+            player.setAttribute("src", msg.src);
+          } else if (msg.type === "bunkai:next-config") {
+            player.setNextEpisode(msg.nextSrc || "", msg.nextTitle || "");
+          } else if (msg.type === "bunkai:set-ambient" && typeof msg.enabled === "boolean") {
+            player.setAmbientEnabled(msg.enabled);
+          } else if (msg.type === "bunkai:set-logo") {
+            player.setLogoOverlay(msg.config || null);
+          } else if (msg.type === "bunkai:set-watermark") {
+            player.setWatermark(msg.text || "");
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>

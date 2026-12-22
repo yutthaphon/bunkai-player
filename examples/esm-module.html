@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BunkaiPlayer — ESM Module Example</title>
+    <style>
+      body { margin: 0; padding: 24px; background: #090b10; color: #f1f5f9; font-family: Inter, system-ui, sans-serif; }
+      .wrap { max-width: 960px; margin: 0 auto; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h2>ESM Import Example (bunkai-player.esm.js)</h2>
+      <div id="player-root"></div>
+    </div>
+
+    <script type="module">
+      import { BunkaiPlayer } from "../dist/bunkai-player.esm.js";
+
+      const player = BunkaiPlayer.mount("#player-root", {
+        src: "https://cdn.example.com/vod/ep01/master.m3u8",
+        accent: "#06b6d4",
+        logoSrc: "https://example.com/logo.svg",
+        logoPosition: "bottom-right",
+        logoOpacity: 0.9,
+        logoSize: 42,
+        watermark: "MEMBER-1024",
+      });
+
+      player.addEventListener("bunkai:metadata", (e) => {
+        console.log("Loaded metadata:", e.detail);
+      });
+    </script>
+  </body>
+</html>

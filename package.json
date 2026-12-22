@@ -1,0 +1,58 @@
+{
+  "name": "bunkai-player",
+  "version": "1.0.0",
+  "description": "Zero-dependency Web Component HLS fMP4 player with ASS/PGS subtitles, 4-corner dynamic logo overlay, in-player episode drawer, and 5-layer Stealth Anti-IDM protection.",
+  "license": "MIT",
+  "author": "Yutthaphon Inchaiya <yutthaphon30667@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yutthaphon/bunkai-player.git"
+  },
+  "homepage": "https://github.com/yutthaphon/bunkai-player#readme",
+  "bugs": {
+    "url": "https://github.com/yutthaphon/bunkai-player/issues"
+  },
+  "type": "module",
+  "sideEffects": true,
+  "main": "./dist/bunkai-player.js",
+  "module": "./dist/bunkai-player.esm.js",
+  "types": "./dist/bunkai-player.d.ts",
+  "unpkg": "./dist/bunkai-player.js",
+  "jsdelivr": "./dist/bunkai-player.js",
+  "exports": {
+    ".": {
+      "types": "./dist/bunkai-player.d.ts",
+      "import": "./dist/bunkai-player.esm.js",
+      "default": "./dist/bunkai-player.js"
+    },
+    "./iife": "./dist/bunkai-player.js",
+    "./embed.html": "./dist/embed.html"
+  },
+  "files": [
+    "dist",
+    "gateway",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "hls",
+    "fmp4",
+    "video-player",
+    "web-component",
+    "ass-subtitles",
+    "pgs-subtitles",
+    "anti-idm",
+    "bunkaihls"
+  ],
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "hls.js": "^1.7.5"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

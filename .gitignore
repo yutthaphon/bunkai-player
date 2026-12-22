@@ -1,0 +1,12 @@
+# Build dependencies & local env
+node_modules/
+.env
+.env.local
+.wrangler/
+*.log
+.DS_Store
+Thumbs.db
+
+# NOTE: dist/ is intentionally tracked so jsDelivr GitHub tag URLs
+# (https://cdn.jsdelivr.net/gh/<user>/bunkai-player@v1.0.0/dist/bunkai-player.js)
+# work immediately after pushing to GitHub.

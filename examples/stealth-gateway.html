@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BunkaiPlayer — Stealth Anti-IDM v2 + Signed Key Gateway</title>
+    <style>
+      body { margin: 0; padding: 24px; background: #090b10; color: #f1f5f9; font-family: Inter, "Noto Sans Thai", sans-serif; }
+      .wrap { max-width: 960px; margin: 0 auto; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h2>Stealth Anti-IDM v2 (manifest.bin + vault.bin)</h2>
+      <bunkai-player id="player"></bunkai-player>
+    </div>
+
+    <script src="../dist/bunkai-player.js"></script>
+    <script>
+      const S3_BASE = "https://cdn.example.com/bunkai-vod";
+      const GATEWAY = "https://key-gw.example.com";
+      const PREFIX = "bakugan-s01e12-av1-stealthv2";
+
+      async function boot() {
+        // 1. ขอ Session Token อายุ 120 วินาที + Dynamic ep_key (จาก vault.bin)
+        const r = await fetch(`${GATEWAY}/api/session?prefix=${encodeURIComponent(PREFIX)}`, { cache: "no-store" });
+        const sess = await r.json();
+
+        // 2. ผูกเข้า <bunkai-player>
+        const player = document.getElementById("player");
+        player.setAttribute("key-gateway", sess.key_gateway);
+        player.setAttribute("stream-prefix", PREFIX);
+        player.setAttribute("gateway-token", sess.token);
+        if (sess.ep_key) player.setAttribute("ep-key", sess.ep_key);
+        player.setAttribute("watermark", "USER-8842 · Protected Stream");
+        player.setAttribute("catalog-url", `${S3_BASE}/catalog.json`);
+        player.setAttribute("session-endpoint", `${GATEWAY}/api/session`);
+        player.setAttribute("src", `${S3_BASE}/${PREFIX}/manifest.bin`);
+      }
+
+      boot().catch(console.error);
+    </script>
+  </body>
+</html>

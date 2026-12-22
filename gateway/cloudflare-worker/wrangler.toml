@@ -1,0 +1,10 @@
+name = "bunkaihls-key-gateway"
+main = "worker.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+BUNKAI_S3_BASE = "https://cdn.example.com/bunkai-vod"
+BUNKAI_ALLOWED_ORIGINS = "https://your-site.com, https://www.your-site.com"
+TOKEN_TTL_SEC = "120"
+
+# Set secret via: wrangler secret put BUNKAI_GATEWAY_SECRET
