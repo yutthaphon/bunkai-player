@@ -17,7 +17,7 @@ Zero-dependency **Web Component (`<bunkai-player>`)** สำหรับเล�
 ### 1. `<script>` Tag / jsDelivr CDN (ง่ายที่สุด)
 ```html
 <!-- Pinned version (recommended for production) -->
-<script src="https://cdn.jsdelivr.net/gh/yutthaphon/bunkai-player@v1.0.0/dist/bunkai-player.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/yutthaphon/bunkai-player@v1.0.1/dist/bunkai-player.js"></script>
 <!-- Or floating major version: https://cdn.jsdelivr.net/gh/yutthaphon/bunkai-player@1/dist/bunkai-player.js -->
 
 <bunkai-player

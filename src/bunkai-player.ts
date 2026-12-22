@@ -375,8 +375,8 @@ export class BunkaiPlayerElement extends HTMLElement {
   private loadedFontUris = new Set<string>();
   private subScale = 1;
   private subOffset = 0;
-  private subColor = "#f8fafc";
-  private subBgMode: "outline" | "shadow" | "box60" | "box90" = "box60";
+  private subColor = "auto";
+  private subBgMode: "outline" | "shadow" | "box60" | "box90" = "outline";
   private subVertPct = 6;
   private subSearch = "";
   private audioSearch = "";
@@ -540,10 +540,18 @@ export class BunkaiPlayerElement extends HTMLElement {
     try {
       const raw = safeGetStorage("bunkai:sub-style");
       if (!raw) return;
-      const st = JSON.parse(raw) as { scale?: number; color?: string; bg?: string; vert?: number };
+      const st = JSON.parse(raw) as { v?: number; scale?: number; color?: string; bg?: string; vert?: number };
       if (typeof st.scale === "number") this.subScale = st.scale;
-      if (typeof st.color === "string") this.subColor = st.color;
-      if (st.bg === "outline" || st.bg === "shadow" || st.bg === "box60" || st.bg === "box90") this.subBgMode = st.bg;
+      if (typeof st.color === "string") {
+        if (st.v === 2) {
+          this.subColor = st.color;
+        } else {
+          this.subColor = st.color.toLowerCase() === "#f8fafc" ? "auto" : st.color;
+        }
+      }
+      if (st.v === 2 && (st.bg === "outline" || st.bg === "shadow" || st.bg === "box60" || st.bg === "box90")) {
+        this.subBgMode = st.bg;
+      }
       if (typeof st.vert === "number") this.subVertPct = st.vert;
     } catch {
       // ignore
@@ -553,7 +561,7 @@ export class BunkaiPlayerElement extends HTMLElement {
   private saveSubStyle() {
     safeSetStorage(
       "bunkai:sub-style",
-      JSON.stringify({ scale: this.subScale, color: this.subColor, bg: this.subBgMode, vert: this.subVertPct })
+      JSON.stringify({ v: 2, scale: this.subScale, color: this.subColor, bg: this.subBgMode, vert: this.subVertPct })
     );
   }
 
@@ -1259,11 +1267,19 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.stopUpnext();
     });
 
-    this.skipBtn.addEventListener("click", () => {
+    this.skipBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
       const t = this.video.currentTime;
-      if (this.meta?.skip_intro && t >= this.meta.skip_intro.start && t < this.meta.skip_intro.end) {
+      const kind = this.skipBtn.dataset.kind;
+      if (this.meta?.skip_intro && ((t >= this.meta.skip_intro.start - 0.5 && t < this.meta.skip_intro.end) || kind === "intro")) {
+        this.skipBtn.dataset.kind = "";
+        this.skipBtn.classList.remove("show");
+        this.classList.remove("skip-shown");
         this.seek(this.meta.skip_intro.end);
-      } else if (this.meta?.skip_outro && t >= this.meta.skip_outro.start && t < this.meta.skip_outro.end) {
+      } else if (this.meta?.skip_outro && ((t >= this.meta.skip_outro.start - 0.5 && t < this.meta.skip_outro.end) || kind === "outro")) {
+        this.skipBtn.dataset.kind = "";
+        this.skipBtn.classList.remove("show");
+        this.classList.remove("skip-shown");
         this.seek(this.meta.skip_outro.end);
       }
     });
@@ -2371,8 +2387,37 @@ export class BunkaiPlayerElement extends HTMLElement {
     }
   }
 
+  private resolveAssOverrideColor(overrideHex: string, assColor: string): string {
+    const clean = overrideHex.trim();
+    let r = 0, g = 0, b = 0;
+    const m6 = clean.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+    const m3 = !m6 ? clean.match(/^#([0-9a-f])([0-9a-f])([0-9a-f])$/i) : null;
+    if (m6) {
+      r = parseInt(m6[1], 16);
+      g = parseInt(m6[2], 16);
+      b = parseInt(m6[3], 16);
+    } else if (m3) {
+      r = parseInt(m3[1] + m3[1], 16);
+      g = parseInt(m3[2] + m3[2], 16);
+      b = parseInt(m3[3] + m3[3], 16);
+    } else {
+      return overrideHex;
+    }
+    const ma = assColor.match(/rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9.]+)\s*\)/i);
+    const a = ma ? ma[1] : "1";
+    return `rgba(${r},${g},${b},${a})`;
+  }
+
   private appendSpanLine(container: HTMLElement, spans: AssRenderedSpan[]) {
     const lineDiv = document.createElement("div");
+    const isBox = this.subBgMode === "box60" || this.subBgMode === "box90";
+    if (isBox) {
+      lineDiv.style.background = this.subBgMode === "box90" ? "rgba(0, 0, 0, 0.9)" : "rgba(0, 0, 0, 0.62)";
+      lineDiv.style.padding = "2px 10px";
+      lineDiv.style.borderRadius = "6px";
+      lineDiv.style.display = "inline-block";
+      lineDiv.style.margin = "1px 0";
+    }
     for (const sp of spans) {
       const s = document.createElement("span");
       s.textContent = sp.text;
@@ -2384,22 +2429,39 @@ export class BunkaiPlayerElement extends HTMLElement {
         s.style.textDecoration = `${sp.underline ? "underline" : ""} ${sp.strikeOut ? "line-through" : ""}`.trim();
       }
       if (sp.spacing) s.style.letterSpacing = `${sp.spacing.toFixed(1)}px`;
+      const effectiveColor = this.subColor !== "auto" ? this.resolveAssOverrideColor(this.subColor, sp.color) : sp.color;
       const o = sp.outline;
-      s.style.textShadow = `${-o}px ${-o}px 0 ${sp.outlineColor}, ${o}px ${-o}px 0 ${sp.outlineColor}, ${-o}px ${o}px 0 ${sp.outlineColor}, ${o}px ${o}px 0 ${sp.outlineColor}, 0 ${sp.shadow + 1}px 4px rgba(0,0,0,0.85)`;
+      if (this.subBgMode === "shadow") {
+        s.style.textShadow = "0 2px 6px rgba(0,0,0,0.95), 0 0 3px #000";
+      } else if (isBox) {
+        s.style.textShadow = "0 1px 3px rgba(0,0,0,0.95)";
+      } else {
+        s.style.textShadow = `${-o}px ${-o}px 0 ${sp.outlineColor}, ${o}px ${-o}px 0 ${sp.outlineColor}, ${-o}px ${o}px 0 ${sp.outlineColor}, ${o}px ${o}px 0 ${sp.outlineColor}, 0 ${sp.shadow + 1}px 4px rgba(0,0,0,0.85)`;
+      }
       if (sp.karaokeProgress !== null) {
         const pct = Math.round(sp.karaokeProgress * 100);
-        s.style.backgroundImage = `linear-gradient(90deg, ${sp.color} ${pct}%, ${sp.secondaryColor} ${pct}%)`;
+        s.style.backgroundImage = `linear-gradient(90deg, ${effectiveColor} ${pct}%, ${sp.secondaryColor} ${pct}%)`;
         s.style.webkitBackgroundClip = "text";
         s.style.backgroundClip = "text";
         s.style.color = "transparent";
         s.style.textShadow = "none";
-        s.style.filter = `drop-shadow(0 0 ${Math.max(1, o)}px ${sp.outlineColor})`;
+        s.style.filter = isBox
+          ? "none"
+          : this.subBgMode === "shadow"
+          ? "drop-shadow(0 2px 4px rgba(0,0,0,0.95))"
+          : `drop-shadow(0 0 ${Math.max(1, o)}px ${sp.outlineColor})`;
       } else {
-        s.style.color = sp.color;
+        s.style.color = effectiveColor;
       }
       lineDiv.appendChild(s);
     }
-    container.appendChild(lineDiv);
+    if (isBox) {
+      const row = document.createElement("div");
+      row.appendChild(lineDiv);
+      container.appendChild(row);
+    } else {
+      container.appendChild(lineDiv);
+    }
   }
 
   private renderSubtitles() {
@@ -2455,7 +2517,7 @@ export class BunkaiPlayerElement extends HTMLElement {
             node.style.textAlign = cue.alignment === 4 ? "left" : cue.alignment === 6 ? "right" : "center";
           } else {
             node.dataset.anchor = "bottom";
-            node.style.bottom = `${Math.max(cue.marginVPct, 6)}%`;
+            node.style.bottom = this.subVertPct === 6 ? `${Math.max(cue.marginVPct, 6)}%` : `${this.subVertPct}%`;
             node.style.left = "5%";
             node.style.right = "5%";
             node.style.textAlign = cue.alignment === 1 ? "left" : cue.alignment === 3 ? "right" : "center";
@@ -2484,7 +2546,8 @@ export class BunkaiPlayerElement extends HTMLElement {
           const node = document.createElement("div");
           node.className = "bp-vtt-cue";
           node.style.fontSize = `${Math.max(12, Math.round(this.videoRect.height * 0.036 * this.subScale))}px`;
-          node.style.color = this.subColor;
+          const vttColor = this.subColor === "auto" ? "#f8fafc" : this.subColor;
+          node.style.color = vttColor;
           if (this.subBgMode === "outline") {
             node.style.background = "transparent";
             node.style.textShadow = "-1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000";
@@ -2568,14 +2631,21 @@ export class BunkaiPlayerElement extends HTMLElement {
     const si = this.meta?.skip_intro;
     const so = this.meta?.skip_outro;
     if (si && t >= si.start && t < si.end - 0.5) {
-      this.skipBtn.innerHTML = `Skip Intro ${ICONS.skipFwd}`;
+      if (this.skipBtn.dataset.kind !== "intro") {
+        this.skipBtn.dataset.kind = "intro";
+        this.skipBtn.innerHTML = `Skip Intro ${ICONS.skipFwd}`;
+      }
       this.skipBtn.classList.add("show");
       this.classList.add("skip-shown");
     } else if (so && t >= so.start && t < so.end - 0.5) {
-      this.skipBtn.innerHTML = `Skip Outro ${ICONS.skipFwd}`;
+      if (this.skipBtn.dataset.kind !== "outro") {
+        this.skipBtn.dataset.kind = "outro";
+        this.skipBtn.innerHTML = `Skip Outro ${ICONS.skipFwd}`;
+      }
       this.skipBtn.classList.add("show");
       this.classList.add("skip-shown");
     } else {
+      this.skipBtn.dataset.kind = "";
       this.skipBtn.classList.remove("show");
       this.classList.remove("skip-shown");
     }
@@ -2836,6 +2906,9 @@ export class BunkaiPlayerElement extends HTMLElement {
       const box = document.createElement("div");
       box.className = "bp-style-section";
       const curHasAss = Boolean(this.getActiveAssDoc(this.activeSubIdx));
+      const presetColors = ["#ffffff", "#fde047", "#67e8f9", "#86efac"];
+      const normColor = this.subColor.toLowerCase();
+      const isCustomColor = normColor !== "auto" && !presetColors.includes(normColor);
       box.innerHTML = `
         <div>
           <div class="bp-style-lbl">Font Size</div>
@@ -2846,7 +2919,12 @@ export class BunkaiPlayerElement extends HTMLElement {
         <div>
           <div class="bp-style-lbl">Text Color</div>
           <div class="bp-color-row" data-group="color">
-            ${[["#f8fafc", "W"], ["#fde047", "Y"], ["#67e8f9", "C"], ["#86efac", "G"]].map(([hex, lbl]) => `<button type="button" class="bp-color-dot ${this.subColor === hex ? "active" : ""}" style="background:${hex}" data-val="${hex}">${lbl}</button>`).join("")}
+            <button type="button" class="bp-color-dot is-auto ${normColor === "auto" ? "active" : ""}" data-val="auto" title="Original subtitle color">Auto</button>
+            ${[["#ffffff", "W"], ["#fde047", "Y"], ["#67e8f9", "C"], ["#86efac", "G"]].map(([hex, lbl]) => `<button type="button" class="bp-color-dot ${normColor === hex ? "active" : ""}" style="background:${hex}" data-val="${hex}">${lbl}</button>`).join("")}
+            <label class="bp-color-dot bp-color-custom ${isCustomColor ? "active" : ""}" title="Custom color"${isCustomColor ? ` style="background:${this.subColor}"` : ""}>
+              <span>+</span>
+              <input type="color" class="bp-color-input" value="${isCustomColor ? this.subColor : "#ff66cc"}" aria-label="Custom subtitle color" />
+            </label>
           </div>
         </div>
         <div>
@@ -2883,12 +2961,25 @@ export class BunkaiPlayerElement extends HTMLElement {
       );
       box.querySelectorAll<HTMLButtonElement>("[data-group='color'] button").forEach((b) =>
         b.addEventListener("click", () => {
-          this.subColor = b.dataset.val || "#f8fafc";
+          this.subColor = b.dataset.val || "auto";
           this.saveSubStyle();
           this.renderSubtitles();
           this.renderMenu();
         })
       );
+      const colorInp = box.querySelector<HTMLInputElement>(".bp-color-input");
+      if (colorInp) {
+        colorInp.addEventListener("input", () => {
+          this.subColor = colorInp.value;
+          this.renderSubtitles();
+        });
+        colorInp.addEventListener("change", () => {
+          this.subColor = colorInp.value;
+          this.saveSubStyle();
+          this.renderSubtitles();
+          this.renderMenu();
+        });
+      }
       box.querySelectorAll<HTMLButtonElement>("[data-group='bg'] button").forEach((b) =>
         b.addEventListener("click", () => {
           this.subBgMode = (b.dataset.val || "box60") as typeof this.subBgMode;
