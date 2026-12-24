@@ -1,14 +1,22 @@
 export {
   BunkaiPlayer,
   BunkaiPlayerElement,
+  inferMediaMimeType,
+  isDirectVideoUrl,
+  parseChaptersVtt,
+  parseTimeRangeAttr,
   type BunkaiCatalogEntry,
   type BunkaiChapter,
+  type BunkaiDirectSource,
   type BunkaiFontMeta,
   type BunkaiLogoOverlay,
   type BunkaiMetadata,
   type BunkaiPgsCue,
   type BunkaiPgsManifest,
   type BunkaiPlayerOptions,
+  type BunkaiSidecarAudio,
+  type BunkaiSidecarSubtitle,
+  type BunkaiSourceType,
   type SecureStreamConfig,
 } from "./bunkai-player";
 

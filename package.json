@@ -1,7 +1,7 @@
 {
   "name": "bunkai-player",
-  "version": "1.2.0",
-  "description": "Zero-dependency Web Component HLS fMP4 player with ASS/PGS subtitles, ASS animations, built-in ambient glow, standalone theater, Chromecast Custom Cast Receiver & AirPlay, 4-corner dynamic logo overlay, episode drawer, and Stealth v2 Anti-IDM protection.",
+  "version": "1.3.0",
+  "description": "Zero-dependency Web Component HLS fMP4 & Direct MP4/WebM/MKV video player with multi-quality switching, sidecar audio sync, ASS/PGS subtitles, ASS animations, built-in ambient glow, standalone theater, Chromecast Custom Cast Receiver & AirPlay, 4-corner dynamic logo overlay, episode drawer, and Stealth v2 Anti-IDM protection.",
   "license": "MIT",
   "author": "Yutthaphon Inchaiya <yutthaphon30667@gmail.com>",
   "repository": {
@@ -41,6 +41,8 @@
   "keywords": [
     "hls",
     "fmp4",
+    "mp4-player",
+    "html5-video",
     "video-player",
     "web-component",
     "ass-subtitles",

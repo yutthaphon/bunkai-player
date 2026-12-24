@@ -135,6 +135,60 @@ export interface BunkaiCatalogEntry {
   poster_key?: string;
 }
 
+export type BunkaiSourceType = "auto" | "hls" | "video";
+
+export interface BunkaiDirectSource {
+  src: string;
+  label?: string;
+  height?: number;
+  bitrate_kbps?: number;
+  type?: string;
+  is_default?: boolean;
+}
+
+export interface BunkaiSidecarSubtitle {
+  src: string;
+  label?: string;
+  language?: string;
+  format?: "ass" | "vtt" | "srt" | "pgs";
+  is_default?: boolean;
+  is_forced?: boolean;
+  id?: string;
+}
+
+export interface BunkaiSidecarAudio {
+  src?: string;
+  label?: string;
+  language?: string;
+  codec?: string;
+  channels?: number;
+  bitrate_kbps?: number;
+  is_default?: boolean;
+  id?: string;
+}
+
+import {
+  inferMediaMimeType,
+  isDirectVideoUrl,
+  parseChaptersVtt,
+  parseTimeRangeAttr,
+} from "./direct";
+export {
+  inferMediaMimeType,
+  isDirectVideoUrl,
+  parseChaptersVtt,
+  parseTimeRangeAttr,
+};
+
+function safeJsonParse<T>(raw: string | null | undefined): T | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
 export interface BunkaiMetadata {
   title: string;
   duration: number;
@@ -142,6 +196,7 @@ export interface BunkaiMetadata {
   video_codec: string;
   encoder_used: string;
   segment_duration: number;
+  sources?: BunkaiDirectSource[];
   resolutions: {
     id: string;
     label: string;
@@ -160,6 +215,8 @@ export interface BunkaiMetadata {
     bitrate_kbps: number;
     is_default: boolean;
     playlist: string;
+    src?: string;
+    uri?: string;
   }[];
   subtitle_tracks: {
     id: string;
@@ -187,7 +244,18 @@ export interface BunkaiMetadata {
 }
 
 export interface BunkaiPlayerOptions {
-  src: string;
+  src?: string;
+  sourceType?: BunkaiSourceType;
+  sources?: BunkaiDirectSource[];
+  subtitles?: BunkaiSidecarSubtitle[];
+  audioTracks?: BunkaiSidecarAudio[];
+  fonts?: BunkaiFontMeta[];
+  skipIntro?: { start: number; end: number } | string;
+  skipOutro?: { start: number; end: number } | string;
+  thumbnailsVtt?: string;
+  chapters?: BunkaiChapter[];
+  title?: string;
+  allowFileDrop?: boolean;
   metadataUrl?: string;
   autoplay?: boolean;
   muted?: boolean;
@@ -396,6 +464,17 @@ export class BunkaiPlayerElement extends HTMLElement {
     "theater-mode",
     "cast-app-id",
     "cast-ticket",
+    "source-type",
+    "sources",
+    "subtitles",
+    "audio-tracks",
+    "fonts",
+    "skip-intro",
+    "skip-outro",
+    "thumbnails-vtt",
+    "chapters",
+    "video-title",
+    "allow-file-drop",
   ];
 
   #shadow: ShadowRoot;
@@ -452,8 +531,24 @@ export class BunkaiPlayerElement extends HTMLElement {
   #hls: Hls | null = null;
   private meta: BunkaiMetadata | null = null;
   private currentSrc = "";
+  private isDirectMode = false;
+  private triedDirectFallback = false;
+  private directCorsRetried = false;
+  private directSources: BunkaiDirectSource[] = [];
+  private activeDirectSourceIdx = -1;
+  private explicitSources: BunkaiDirectSource[] | null = null;
+  private explicitSubtitles: BunkaiSidecarSubtitle[] | null = null;
+  private explicitAudioTracks: BunkaiSidecarAudio[] | null = null;
+  private sidecarAudio: HTMLAudioElement | null = null;
+  private sidecarMediaSrcNode: MediaElementAudioSourceNode | null = null;
+  private userMuted = false;
+  private userVolume = 1;
+  private localObjectUrl: string | null = null;
+  private childObserver: MutationObserver | null = null;
+  private pendingRestoreRate = 1;
+  private pendingRestorePlay = false;
   private videoRect = { width: 854, height: 480 };
-  private audioTracks: { index: number; name: string; lang: string }[] = [];
+  private audioTracks: { index: number; name: string; lang: string; sidecarSrc?: string; nativeIdx?: number }[] = [];
   private activeAudioIdx = 0;
 
   // Subtitles (primary + dual + external + ASS fonts + PGS bitmap)
@@ -635,11 +730,31 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.#scrubSensitiveAttrs();
     const catAttr = this.getAttribute("catalog-url") || "";
     if (catAttr) void this.loadCatalogFromUrl(catAttr);
+    if (this.getAttribute("muted") !== null && this.getAttribute("muted") !== "false") {
+      this.userMuted = true;
+      this.#video.muted = true;
+    }
 
-    const src = this.getAttribute("src");
+    if (!this.childObserver) {
+      this.childObserver = new MutationObserver(() => {
+        if (!this.currentSrc) this.scheduleAttrLoad();
+      });
+      this.childObserver.observe(this, { childList: true });
+    }
+
+    const src = this.getAttribute("src") || this.resolveInitialDeclarativeSrc();
     if (src && src !== this.currentSrc) {
       this.scheduleAttrLoad();
     }
+  }
+
+  private resolveInitialDeclarativeSrc(): string {
+    const explicit = this.getAttribute("src")?.trim();
+    if (explicit) return explicit;
+    const sources = this.collectDirectSources("");
+    if (sources.length === 0) return "";
+    const def = sources.find((s) => s.is_default) || sources[0];
+    return def.src || "";
   }
 
   private scheduleAttrLoad() {
@@ -649,7 +764,7 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.attrLoadScheduled = false;
       if (!this.isConnected) return;
       this.#scrubSensitiveAttrs();
-      const src = this.getAttribute("src");
+      const src = this.resolveInitialDeclarativeSrc();
       if (src && src !== this.currentSrc) {
         void this.load(src, this.getAttribute("metadata") || undefined);
       }
@@ -699,6 +814,18 @@ export class BunkaiPlayerElement extends HTMLElement {
     }
     this.#hls?.destroy();
     this.#hls = null;
+    this.childObserver?.disconnect();
+    this.childObserver = null;
+    if (this.sidecarAudio) {
+      try {
+        this.sidecarAudio.pause();
+        this.sidecarAudio.src = "";
+      } catch { /* ignore */ }
+    }
+    if (this.localObjectUrl) {
+      try { URL.revokeObjectURL(this.localObjectUrl); } catch { /* ignore */ }
+      this.localObjectUrl = null;
+    }
     if (this.audioCtx) {
       void this.audioCtx.close().catch(() => {});
       this.audioCtx = null;
@@ -714,8 +841,27 @@ export class BunkaiPlayerElement extends HTMLElement {
     } else if (name === "src" && val && val !== this.currentSrc) {
       this.scheduleAttrLoad();
     } else if (name === "muted") {
-      this.#video.muted = val !== null && val !== "false";
-      this.updateVolumeIcon();
+      this.userMuted = val !== null && val !== "false";
+      this.applyEffectiveVolume();
+    } else if (name === "sources" || name === "source-type") {
+      if (name === "sources") this.explicitSources = safeJsonParse<BunkaiDirectSource[]>(val);
+      if (!this.currentSrc) this.scheduleAttrLoad();
+      else if (this.isDirectMode) {
+        this.directSources = this.collectDirectSources(this.currentSrc);
+        if (this.menu === "quality") this.renderMenu();
+      }
+    } else if (name === "subtitles") {
+      this.explicitSubtitles = safeJsonParse<BunkaiSidecarSubtitle[]>(val);
+      if (this.currentSrc && this.explicitSubtitles) {
+        void this.loadDeclarativeSubtitles(this.currentSrc);
+      }
+    } else if (name === "audio-tracks") {
+      this.explicitAudioTracks = safeJsonParse<BunkaiSidecarAudio[]>(val);
+      if (this.currentSrc && this.isDirectMode && this.explicitAudioTracks) {
+        this.applyDirectAudioTracks(this.explicitAudioTracks);
+      }
+    } else if (name === "skip-intro" || name === "skip-outro" || name === "video-title" || name === "chapters" || name === "thumbnails-vtt" || name === "fonts") {
+      if (this.currentSrc) this.applyStandaloneMetaAttrs(this.currentSrc);
     } else if (name === "next-src") {
       this.nextSrc = val || "";
       this.upnextDismissed = false;
@@ -1849,11 +1995,12 @@ export class BunkaiPlayerElement extends HTMLElement {
       });
     });
 
-    // Drag & drop external subtitle onto player
+    // Drag & drop external subtitle or local video onto player
     let dragDepth = 0;
     this.addEventListener("dragenter", (e) => {
       e.preventDefault();
       dragDepth++;
+      this.updateDropMaskText();
       this.dropMask.classList.add("show");
     });
     this.addEventListener("dragover", (e) => {
@@ -1867,8 +2014,20 @@ export class BunkaiPlayerElement extends HTMLElement {
       e.preventDefault();
       dragDepth = 0;
       this.dropMask.classList.remove("show");
-      const file = e.dataTransfer?.files?.[0];
-      if (file) void this.loadExternalSubtitleFile(file);
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length === 0) return;
+      const isVid = (f: File) =>
+        f.type.startsWith("video/") || /\.(mp4|m4v|webm|mkv|mov|ogv|ogg)$/i.test(f.name);
+      const isSub = (f: File) => /\.(srt|ass|ssa|vtt|txt)$/i.test(f.name);
+      const vidFile = files.find(isVid);
+      const subFiles = files.filter(isSub);
+      if (vidFile && this.isFileDropAllowed()) {
+        void this.loadLocalVideoFile(vidFile, subFiles);
+      } else if (subFiles.length > 0) {
+        void (async () => {
+          for (const sf of subFiles) await this.loadExternalSubtitleFile(sf);
+        })();
+      }
     });
 
     this.fileInput.addEventListener("change", () => {
@@ -2046,14 +2205,14 @@ export class BunkaiPlayerElement extends HTMLElement {
     });
 
     this.volBtn.addEventListener("click", () => {
-      this.#video.muted = !this.#video.muted;
-      this.updateVolumeIcon();
+      this.userMuted = !this.userMuted;
+      this.applyEffectiveVolume();
     });
     this.volSlider.addEventListener("input", () => {
       const v = Number(this.volSlider.value);
-      this.#video.volume = v;
-      this.#video.muted = v === 0;
-      this.updateVolumeIcon();
+      this.userVolume = v;
+      this.userMuted = v === 0;
+      this.applyEffectiveVolume();
     });
 
     this.abChip.addEventListener("click", () => this.clearAbLoop());
@@ -2164,6 +2323,7 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.playBtn.innerHTML = ICONS.pause;
       this.playBtn.setAttribute("aria-label", "Pause");
       this.pokeControls(this.lastPointerType !== "mouse" ? 1800 : 2500);
+      this.syncSidecarAudio("play");
       this.startRafIfNeeded();
       this.syncMediaSession();
       this.emitState(true);
@@ -2175,6 +2335,7 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.classList.add("controls-shown");
       this.classList.remove("is-idle");
       this.clearHideTimer();
+      this.syncSidecarAudio("pause");
       this.stopRaf();
       this.syncCenterPlayButton();
       this.playBtn.innerHTML = this.#video.ended ? ICONS.replay : ICONS.play;
@@ -2185,6 +2346,7 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.emitEvent("bunkai:pause", { currentTime: this.#video.currentTime || 0, duration: this.getDuration() }, true);
     });
     this.#video.addEventListener("ended", () => {
+      this.syncSidecarAudio("pause");
       this.syncCenterPlayButton();
       this.emitEvent("bunkai:ended", { duration: this.getDuration() }, true);
       if (this.nextSrc && !this.upnextDismissed) {
@@ -2193,19 +2355,65 @@ export class BunkaiPlayerElement extends HTMLElement {
       safeRemoveStorage(this.resumeKey());
     });
     this.#video.addEventListener("seeked", () => {
+      this.syncSidecarAudio("seek");
       this.syncMediaSession();
       this.emitEvent("bunkai:seeked", { currentTime: this.#video.currentTime || 0 });
     });
-    this.#video.addEventListener("waiting", () => this.spinner.classList.add("show"));
-    this.#video.addEventListener("playing", () => this.spinner.classList.remove("show"));
+    this.#video.addEventListener("waiting", () => {
+      this.spinner.classList.add("show");
+      this.syncSidecarAudio("pause");
+    });
+    this.#video.addEventListener("playing", () => {
+      this.spinner.classList.remove("show");
+      this.syncSidecarAudio("play");
+    });
     this.#video.addEventListener("canplay", () => this.spinner.classList.remove("show"));
+    this.#video.addEventListener("ratechange", () => {
+      if (this.sidecarAudio) {
+        this.sidecarAudio.playbackRate = this.#video.playbackRate || 1;
+      }
+    });
+    this.#video.addEventListener("error", () => {
+      if (!this.isDirectMode || !this.currentSrc) return;
+      if (!this.directCorsRetried && this.#video.hasAttribute("crossorigin")) {
+        this.directCorsRetried = true;
+        const resumeAt = this.#video.currentTime || this.pendingStartSec || 0;
+        const wantPlay = !this.#video.paused || this.pendingRestorePlay;
+        this.#video.removeAttribute("crossorigin");
+        this.#video.src = this.applyAuthToUrl(this.currentSrc);
+        this.#video.load();
+        if (resumeAt > 0.2) this.pendingStartSec = resumeAt;
+        if (wantPlay) void this.safePlay(false);
+        return;
+      }
+      const errCode = this.#video.error?.code;
+      this.showError(
+        errCode === 4
+          ? "Direct video format is not supported by this browser."
+          : `Unable to load video stream${errCode ? ` (media error ${errCode})` : ""}.`
+      );
+    });
     this.#video.addEventListener("timeupdate", () => this.onTimeUpdate());
     this.#video.addEventListener("loadedmetadata", () => {
+      this.spinner.classList.remove("show");
       this.recomputeSubRect();
       this.renderChapterGaps();
+      if (this.isDirectMode) {
+        this.syncDirectQualityBadge();
+        this.discoverNativeAudioTracks();
+        this.applyEffectiveVolume();
+      }
       if (this.pendingStartSec > 0) {
         this.seek(this.pendingStartSec);
         this.pendingStartSec = 0;
+      }
+      if (this.pendingRestoreRate && this.pendingRestoreRate !== 1) {
+        this.#video.playbackRate = this.pendingRestoreRate;
+        this.pendingRestoreRate = 1;
+      }
+      if (this.pendingRestorePlay) {
+        this.pendingRestorePlay = false;
+        void this.safePlay(false);
       }
       this.syncMediaSession();
       this.onTimeUpdate();
@@ -2618,6 +2826,7 @@ export class BunkaiPlayerElement extends HTMLElement {
     if (this.audioCtx?.state === "suspended") {
       void this.audioCtx.resume().catch(() => {});
     }
+    this.ensureSidecarWebAudio();
     if (this.gainNode) {
       this.gainNode.gain.value = Math.max(0, Math.min(2.5, this.gainPct / 100));
     }
@@ -2704,12 +2913,499 @@ export class BunkaiPlayerElement extends HTMLElement {
     }
   }
 
+  private isFileDropAllowed(): boolean {
+    if (this.detectedStealth) return false;
+    const attr = (this.getAttribute("allow-file-drop") || "").trim().toLowerCase();
+    return attr !== "false" && attr !== "0";
+  }
+
+  private updateDropMaskText() {
+    if (!this.dropMask) return;
+    if (this.isFileDropAllowed()) {
+      this.dropMask.innerHTML =
+        'Drop Video or Subtitle File<span>Supports .mp4 · .webm · .mkv · .mov and .srt · .ass · .ssa · .vtt</span>';
+    } else {
+      this.dropMask.innerHTML =
+        'Drop Subtitle File<span>Supports .srt · .ass · .ssa · .vtt (UTF-8 / Thai Windows-874)</span>';
+    }
+  }
+
+  private getSourceTypeMode(): BunkaiSourceType {
+    const raw = (this.getAttribute("source-type") || "auto").trim().toLowerCase();
+    if (raw === "video" || raw === "direct") return "video";
+    if (raw === "hls") return "hls";
+    return "auto";
+  }
+
+  private isSidecarAudioActive(): boolean {
+    const cur = this.audioTracks.find((a) => a.index === this.activeAudioIdx);
+    return Boolean(cur?.sidecarSrc && this.sidecarAudio);
+  }
+
+  private applyEffectiveVolume() {
+    if (!this.#video) return;
+    const sidecar = this.isSidecarAudioActive();
+    if (sidecar && this.sidecarAudio) {
+      this.#video.muted = true;
+      this.sidecarAudio.muted = this.userMuted;
+      this.sidecarAudio.volume = Math.max(0, Math.min(1, this.userVolume));
+    } else {
+      this.#video.muted = this.userMuted;
+      this.#video.volume = Math.max(0, Math.min(1, this.userVolume));
+    }
+    this.updateVolumeIcon();
+  }
+
+  private ensureSidecarWebAudio() {
+    if (!this.audioCtx || !this.vocalFilter || !this.sidecarAudio || this.sidecarMediaSrcNode) return;
+    try {
+      const node = this.audioCtx.createMediaElementSource(this.sidecarAudio);
+      node.connect(this.vocalFilter);
+      this.sidecarMediaSrcNode = node;
+    } catch {
+      // ignore if cross-origin element cannot connect
+    }
+  }
+
+  private syncSidecarAudio(action: "play" | "pause" | "seek" | "drift") {
+    if (!this.sidecarAudio || !this.isSidecarAudioActive()) return;
+    const a = this.sidecarAudio;
+    const vt = this.#video.currentTime || 0;
+    if (action === "seek") {
+      try { a.currentTime = vt; } catch { /* ignore */ }
+      return;
+    }
+    if (action === "pause") {
+      if (!a.paused) {
+        try { a.pause(); } catch { /* ignore */ }
+      }
+      return;
+    }
+    if (action === "play") {
+      try {
+        if (Math.abs((a.currentTime || 0) - vt) > 0.12) a.currentTime = vt;
+        a.playbackRate = this.#video.playbackRate || 1;
+        if (a.paused && !this.#video.paused) {
+          void a.play().catch(() => {});
+        }
+      } catch { /* ignore */ }
+      return;
+    }
+    if (!this.#video.paused && !a.paused) {
+      if (Math.abs((a.currentTime || 0) - vt) > 0.18) {
+        try { a.currentTime = vt; } catch { /* ignore */ }
+      }
+    }
+  }
+
+  private collectDirectSources(primarySrc: string): BunkaiDirectSource[] {
+    const out: BunkaiDirectSource[] = [];
+    const seen = new Set<string>();
+    const push = (item: BunkaiDirectSource) => {
+      const s = (item?.src || "").trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      out.push({
+        src: s,
+        label: item.label || (item.height ? `${item.height}p` : ""),
+        height: item.height,
+        bitrate_kbps: item.bitrate_kbps,
+        type: item.type || inferMediaMimeType(s),
+        is_default: item.is_default,
+      });
+    };
+    const list =
+      this.explicitSources ||
+      safeJsonParse<BunkaiDirectSource[]>(this.getAttribute("sources")) ||
+      this.meta?.sources ||
+      [];
+    for (const s of list) push(s);
+    const childSources = Array.from(this.querySelectorAll("source"));
+    for (const el of childSources) {
+      const s = (el.getAttribute("src") || "").trim();
+      if (!s) continue;
+      const h = Number(el.getAttribute("data-height") || el.getAttribute("size") || "0") || undefined;
+      const br = Number(el.getAttribute("data-bitrate") || "0") || undefined;
+      push({
+        src: s,
+        label: el.getAttribute("label") || el.getAttribute("data-label") || (h ? `${h}p` : ""),
+        height: h,
+        bitrate_kbps: br,
+        type: el.getAttribute("type") || undefined,
+        is_default: el.hasAttribute("default"),
+      });
+    }
+    if (out.length === 0 && primarySrc && isDirectVideoUrl(primarySrc, this.getSourceTypeMode())) {
+      push({ src: primarySrc, label: "Original", type: inferMediaMimeType(primarySrc), is_default: true });
+    }
+    return out;
+  }
+
+  private collectDeclarativeSubtitles(srcBase: string): BunkaiSidecarSubtitle[] {
+    const out: BunkaiSidecarSubtitle[] = [];
+    const list =
+      this.explicitSubtitles ||
+      safeJsonParse<BunkaiSidecarSubtitle[]>(this.getAttribute("subtitles")) ||
+      [];
+    for (const s of list) {
+      if (!s?.src) continue;
+      out.push({ ...s, src: resolveRel(srcBase, s.src) });
+    }
+    const tracks = Array.from(this.querySelectorAll("track"));
+    for (const tr of tracks) {
+      const kind = (tr.getAttribute("kind") || "subtitles").toLowerCase();
+      if (kind !== "subtitles" && kind !== "captions") continue;
+      const s = (tr.getAttribute("src") || "").trim();
+      if (!s) continue;
+      const lower = s.split("?")[0].toLowerCase();
+      const fmt: BunkaiSidecarSubtitle["format"] = lower.endsWith(".ass") || lower.endsWith(".ssa")
+        ? "ass"
+        : lower.endsWith(".json")
+        ? "pgs"
+        : lower.endsWith(".srt")
+        ? "srt"
+        : "vtt";
+      out.push({
+        src: resolveRel(srcBase, s),
+        label: tr.getAttribute("label") || tr.getAttribute("srclang") || "Subtitle",
+        language: tr.getAttribute("srclang") || "und",
+        format: fmt,
+        is_default: tr.hasAttribute("default"),
+      });
+    }
+    return out;
+  }
+
+  private async loadDeclarativeSubtitles(srcBase: string) {
+    const items = this.collectDeclarativeSubtitles(srcBase);
+    if (items.length === 0) return;
+    let firstDefaultIdx = -1;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const lower = item.src.split("?")[0].toLowerCase();
+      const fmt =
+        item.format ||
+        (lower.endsWith(".ass") || lower.endsWith(".ssa")
+          ? "ass"
+          : lower.endsWith(".json")
+          ? "pgs"
+          : "vtt");
+      const id = item.id || `sidecar-sub-${i}-${Date.now()}`;
+      try {
+        const res = await this.authedFetch(item.src);
+        if (!res.ok) continue;
+        const idx = this.subTracks.length;
+        if (fmt === "pgs") {
+          this.pgsDocs[id] = { manifest: (await res.json()) as BunkaiPgsManifest, baseUrl: item.src };
+        } else {
+          const buf = await res.arrayBuffer();
+          const { text } = decodeSubtitleBytes(buf);
+          if (fmt === "ass" || /\[v4\+? styles\]/i.test(text)) {
+            this.assDocs[id] = parseAssDocument(text);
+          } else {
+            this.vttDocs[idx] = parseSrtOrVttCues(text);
+          }
+        }
+        const resolvedFmt: "ass" | "vtt" | "pgs" = this.pgsDocs[id]
+          ? "pgs"
+          : this.assDocs[id]
+          ? "ass"
+          : "vtt";
+        this.subTracks.push({
+          index: idx,
+          id,
+          name: item.label || item.language || `Subtitle ${idx + 1}`,
+          lang: item.language || "und",
+          format: resolvedFmt,
+        });
+        if (item.is_default && firstDefaultIdx < 0) firstDefaultIdx = idx;
+      } catch {
+        // ignore unreachable sidecar subtitle
+      }
+    }
+    this.syncTrackButtons();
+    if (this.pendingResumeSubLang === "off") {
+      this.selectSubtitle(-1, "off");
+    } else if (this.activeSubMode === "off" && this.subTracks.length > 0) {
+      const resumeIdx = this.pendingResumeSubLang
+        ? this.subTracks.findIndex((s) => s.lang.toLowerCase() === this.pendingResumeSubLang.toLowerCase())
+        : -1;
+      const pick = resumeIdx >= 0 ? resumeIdx : firstDefaultIdx >= 0 ? firstDefaultIdx : 0;
+      const st = this.subTracks[pick];
+      if (st) this.selectSubtitle(pick, this.pgsDocs[st.id] ? "pgs" : this.assDocs[st.id] ? "ass" : "vtt");
+    }
+    this.pendingResumeSubLang = "";
+    this.startRafIfNeeded();
+    if (this.menu === "subs" || this.menu === "subs-dual") this.renderMenu();
+  }
+
+  private applyDirectAudioTracks(tracks: BunkaiSidecarAudio[]) {
+    if (!tracks || tracks.length === 0) return;
+    this.audioTracks = tracks.map((t, idx) => ({
+      index: idx,
+      name: t.label || t.language || (t.src ? `Audio ${idx + 1}` : "Original Audio"),
+      lang: t.language || "und",
+      sidecarSrc: t.src ? resolveRel(this.currentSrc, t.src) : undefined,
+    }));
+    const defIdx = Math.max(0, tracks.findIndex((t) => Boolean(t.is_default)));
+    const resumeIdx = this.pendingResumeAudioLang
+      ? this.audioTracks.findIndex((a) => a.lang.toLowerCase() === this.pendingResumeAudioLang.toLowerCase())
+      : -1;
+    const pick = resumeIdx >= 0 ? resumeIdx : defIdx;
+    this.setAudioTrack(pick);
+    this.syncTrackButtons();
+  }
+
+  private discoverNativeAudioTracks() {
+    if (this.audioTracks.length > 0) return;
+    const native = (this.#video as HTMLVideoElement & {
+      audioTracks?: { length: number; [i: number]: { label?: string; language?: string; enabled?: boolean } };
+    }).audioTracks;
+    if (!native || native.length <= 1) return;
+    const list: { index: number; name: string; lang: string; nativeIdx?: number }[] = [];
+    let enabledIdx = 0;
+    for (let i = 0; i < native.length; i++) {
+      const tr = native[i];
+      if (tr.enabled) enabledIdx = i;
+      list.push({
+        index: i,
+        name: tr.label || tr.language || `Audio ${i + 1}`,
+        lang: tr.language || "und",
+        nativeIdx: i,
+      });
+    }
+    this.audioTracks = list;
+    this.activeAudioIdx = enabledIdx;
+    this.syncTrackButtons();
+  }
+
+  private applyStandaloneMetaAttrs(srcBase: string) {
+    const titleAttr = (this.getAttribute("video-title") || "").trim();
+    const siAttr = parseTimeRangeAttr(this.getAttribute("skip-intro"));
+    const soAttr = parseTimeRangeAttr(this.getAttribute("skip-outro"));
+    const chAttr = safeJsonParse<BunkaiChapter[]>(this.getAttribute("chapters"));
+    const thumbsAttr = (this.getAttribute("thumbnails-vtt") || "").trim();
+    const fontsAttr = safeJsonParse<BunkaiFontMeta[]>(this.getAttribute("fonts"));
+
+    if (titleAttr || siAttr || soAttr || chAttr?.length || thumbsAttr || fontsAttr?.length) {
+      if (!this.meta) {
+        this.meta = {
+          title: titleAttr,
+          duration: 0,
+          video_codec: "direct",
+          encoder_used: "native",
+          segment_duration: 0,
+          resolutions: [],
+          audio_tracks: [],
+          subtitle_tracks: [],
+          chapters: chAttr || [],
+        };
+      }
+      if (titleAttr) this.meta.title = titleAttr;
+      if (siAttr) this.meta.skip_intro = siAttr;
+      if (soAttr) this.meta.skip_outro = soAttr;
+      if (chAttr?.length) this.meta.chapters = chAttr;
+      if (thumbsAttr) this.meta.thumbnails_vtt = thumbsAttr;
+      if (fontsAttr?.length) this.meta.fonts = fontsAttr;
+      this.titleEl.textContent = this.meta.title || "";
+      this.renderChapterGaps();
+    }
+
+    if (thumbsAttr) {
+      void this.loadThumbnails(thumbsAttr, srcBase);
+    } else {
+      const thumbTrack = Array.from(this.querySelectorAll("track")).find(
+        (t) => (t.getAttribute("kind") || "").toLowerCase() === "thumbnails" && t.getAttribute("src")
+      );
+      if (thumbTrack) {
+        void this.loadThumbnails(thumbTrack.getAttribute("src") || undefined, srcBase);
+      }
+    }
+
+    const chTrack = Array.from(this.querySelectorAll("track")).find(
+      (t) => (t.getAttribute("kind") || "").toLowerCase() === "chapters" && t.getAttribute("src")
+    );
+    if (chTrack) {
+      const chUrl = resolveRel(srcBase, chTrack.getAttribute("src") || "");
+      void this.authedFetch(chUrl)
+        .then((r) => (r.ok ? r.text() : ""))
+        .then((txt) => {
+          if (!txt) return;
+          const parsed = parseChaptersVtt(txt);
+          if (parsed.length > 0 && this.meta) {
+            this.meta.chapters = parsed;
+            this.renderChapterGaps();
+          } else if (parsed.length > 0) {
+            this.meta = {
+              title: titleAttr,
+              duration: 0,
+              video_codec: "direct",
+              encoder_used: "native",
+              segment_duration: 0,
+              resolutions: [],
+              audio_tracks: [],
+              subtitle_tracks: [],
+              chapters: parsed,
+            };
+            this.renderChapterGaps();
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (fontsAttr?.length) {
+      void this.loadFonts(fontsAttr, srcBase);
+    }
+  }
+
+  private syncDirectQualityBadge() {
+    const cur = this.directSources[this.activeDirectSourceIdx];
+    const h = cur?.height || this.#video.videoHeight || 0;
+    this.activeLevelLabel = cur?.label || (h ? `${h}p` : "Original");
+    if (h >= 2000) {
+      this.resBadge.textContent = "4K";
+      this.resBadge.style.display = "block";
+    } else if (h >= 1000) {
+      this.resBadge.textContent = "HD";
+      this.resBadge.style.display = "block";
+    } else {
+      this.resBadge.style.display = "none";
+    }
+  }
+
+  private attachDirectVideo(src: string, keepTracks = false) {
+    this.isDirectMode = true;
+    this.directCorsRetried = false;
+    if (this.#hls) {
+      this.#hls.destroy();
+      this.#hls = null;
+    }
+    if (!keepTracks) {
+      this.directSources = this.collectDirectSources(src);
+      const matchIdx = this.directSources.findIndex((s) => s.src === src);
+      this.activeDirectSourceIdx = matchIdx >= 0 ? matchIdx : 0;
+      const sidecarList =
+        this.explicitAudioTracks ||
+        safeJsonParse<BunkaiSidecarAudio[]>(this.getAttribute("audio-tracks")) ||
+        (this.meta?.audio_tracks || [])
+          .filter((a) => Boolean(a.src || a.uri))
+          .map((a) => ({
+            src: a.src || a.uri,
+            label: a.name,
+            language: a.language,
+            codec: a.codec,
+            channels: a.channels,
+            bitrate_kbps: a.bitrate_kbps,
+            is_default: a.is_default,
+            id: a.id,
+          }));
+      if (sidecarList.length > 0) {
+        this.applyDirectAudioTracks(sidecarList);
+      }
+      void this.loadDeclarativeSubtitles(src);
+    }
+    this.syncDirectQualityBadge();
+
+    const finalUrl = this.applyAuthToUrl(src);
+    const isLocalBlob = /^blob:|^data:/i.test(finalUrl);
+    if (isLocalBlob) {
+      this.#video.removeAttribute("crossorigin");
+    } else {
+      const withCreds = this.getAttribute("with-credentials") === "true" || this.getAttribute("with-credentials") === "1";
+      this.#video.crossOrigin = withCreds ? "use-credentials" : "anonymous";
+    }
+    this.#video.src = finalUrl;
+    this.#video.load();
+    if (this.hasAttribute("autoplay") && this.getAttribute("autoplay") !== "false" && !keepTracks) {
+      void this.safePlay(false);
+    }
+    this.updateStatsHud();
+  }
+
+  public setSources(sources: BunkaiDirectSource[], autoLoad = true) {
+    this.explicitSources = Array.isArray(sources) ? sources : [];
+    this.directSources = this.collectDirectSources(this.currentSrc);
+    if (autoLoad && this.directSources.length > 0) {
+      const def = this.directSources.find((s) => s.is_default) || this.directSources[0];
+      void this.load(def.src, this.getAttribute("metadata") || undefined);
+    } else if (this.menu === "quality") {
+      this.renderMenu();
+    }
+  }
+
+  public setSubtitles(subs: BunkaiSidecarSubtitle[]) {
+    this.explicitSubtitles = Array.isArray(subs) ? subs : [];
+    if (this.currentSrc) {
+      void this.loadDeclarativeSubtitles(this.currentSrc);
+    }
+  }
+
+  public setAudioTracks(tracks: BunkaiSidecarAudio[]) {
+    this.explicitAudioTracks = Array.isArray(tracks) ? tracks : [];
+    if (this.currentSrc && this.isDirectMode) {
+      this.applyDirectAudioTracks(this.explicitAudioTracks);
+    }
+  }
+
+  public switchDirectQuality(idx: number) {
+    const target = this.directSources[idx];
+    if (!target || idx === this.activeDirectSourceIdx) return;
+    const curTime = this.#video.currentTime || 0;
+    const wasPlaying = !this.#video.paused;
+    const rate = this.#video.playbackRate || 1;
+    this.activeDirectSourceIdx = idx;
+    this.currentSrc = target.src;
+    this.pendingStartSec = curTime;
+    this.pendingRestoreRate = rate;
+    this.pendingRestorePlay = wasPlaying;
+    this.attachDirectVideo(target.src, true);
+    this.emitEvent("bunkai:quality", {
+      level: idx,
+      label: target.label || (target.height ? `${target.height}p` : `Q${idx + 1}`),
+      height: target.height || 0,
+    });
+    this.showToast(`Quality: ${target.label || (target.height ? `${target.height}p` : `Q${idx + 1}`)}`, undefined, 1300);
+  }
+
+  public async loadLocalVideoFile(file: File, companionSubtitles?: File[]): Promise<void> {
+    if (this.localObjectUrl) {
+      try { URL.revokeObjectURL(this.localObjectUrl); } catch { /* ignore */ }
+    }
+    const blobUrl = URL.createObjectURL(file);
+    this.localObjectUrl = blobUrl;
+    this.setAttribute("source-type", "video");
+    this.setAttribute("video-title", file.name.replace(/\.[^.]+$/, ""));
+    await this.load(blobUrl);
+    if (companionSubtitles?.length) {
+      for (const sf of companionSubtitles) {
+        await this.loadExternalSubtitleFile(sf);
+      }
+    }
+    this.showToast(`Playing local file: ${file.name}`);
+  }
+
   public async load(src: string, metadataUrl?: string): Promise<void> {
     this.clearTapTimers();
     this.clearHold();
     this.#scrubSensitiveAttrs();
     const prevSrcClean = this.currentSrc.split("?")[0];
+    if (this.localObjectUrl && src !== this.localObjectUrl) {
+      try { URL.revokeObjectURL(this.localObjectUrl); } catch { /* ignore */ }
+      this.localObjectUrl = null;
+    }
+    if (this.sidecarAudio) {
+      try {
+        this.sidecarAudio.pause();
+        this.sidecarAudio.removeAttribute("src");
+        this.sidecarAudio.load();
+      } catch { /* ignore */ }
+    }
     this.currentSrc = src;
+    this.isDirectMode = false;
+    this.triedDirectFallback = false;
+    this.directCorsRetried = false;
+    this.directSources = [];
+    this.activeDirectSourceIdx = -1;
     this.errBox.classList.remove("show");
     this.spinner.classList.add("show");
     this.hasStarted = false;
@@ -2809,91 +3505,107 @@ export class BunkaiPlayerElement extends HTMLElement {
     }
 
     if (this.getAttribute("muted") !== null && this.getAttribute("muted") !== "false") {
-      this.#video.muted = true;
-      this.updateVolumeIcon();
+      this.userMuted = true;
+      this.applyEffectiveVolume();
     }
 
-    const metaTarget = metadataUrl || resolveRel(src, "metadata.json");
-    try {
-      const r = await this.authedFetch(`${metaTarget}?t=${Date.now()}`);
-      if (r.ok) {
-        const meta = (await r.json()) as BunkaiMetadata;
-        this.meta = meta;
-        this.detectedAes128 = Boolean(meta.encrypted_aes128);
-        if (meta.stealth_mode) this.detectedStealth = true;
-        if (meta.dynamic_stealth_v2) this.detectedStealthV2 = true;
-        if (meta.poster && !this.getAttribute("poster")) {
-          this.#video.poster = this.applyAuthToUrl(resolveRel(src, meta.poster));
-        }
-        this.renderLogoOverlay();
-        if (meta.forensic_watermark && !this.getAttribute("watermark")) {
-          this.setWatermark(meta.forensic_watermark);
-        }
-        this.titleEl.textContent = meta.title || "";
-        this.renderChapterGaps();
-        this.syncMediaSession();
-        this.dispatchEvent(new CustomEvent("bunkai:metadata", { detail: meta, bubbles: true, composed: true }));
+    const explicitType = this.getSourceTypeMode();
+    const candidateSources = this.collectDirectSources(src);
+    const useDirect =
+      explicitType === "video" ||
+      (explicitType === "auto" && (isDirectVideoUrl(src) || (candidateSources.length > 0 && !/\.(m3u8|bin)(\?|$)/i.test(src))));
+    const explicitMetaUrl = (metadataUrl || this.getAttribute("metadata") || "").trim();
 
-        void this.loadThumbnails(meta.thumbnails_vtt, src);
-        void this.loadFonts(meta.fonts, src);
-
-        void Promise.all(
-          (meta.subtitle_tracks || []).map(async (st, idx) => {
-            if (st.pgs_uri) {
-              try {
-                const pgsUrl = resolveRel(src, st.pgs_uri);
-                const rp = await this.authedFetch(pgsUrl);
-                if (rp.ok) {
-                  this.pgsDocs[st.id] = { manifest: (await rp.json()) as BunkaiPgsManifest, baseUrl: pgsUrl };
-                }
-              } catch { /* ignore */ }
-            }
-            if (st.ass_uri) {
-              try {
-                const ra = await this.authedFetch(resolveRel(src, st.ass_uri));
-                if (ra.ok) this.assDocs[st.id] = parseAssDocument(await ra.text());
-              } catch { /* ignore */ }
-            }
-            if (st.uri) {
-              try {
-                const rv = await this.authedFetch(resolveRel(src, st.uri));
-                if (rv.ok) this.vttDocs[idx] = parseSrtOrVttCues(await rv.text());
-              } catch { /* ignore */ }
-            }
-          })
-        ).then(() => {
-          if (this.pendingResumeSubLang === "off") {
-            this.selectSubtitle(-1, "off");
-          } else {
-            const resumeIdx = this.pendingResumeSubLang
-              ? meta.subtitle_tracks.findIndex(
-                  (s) => s.language.toLowerCase() === this.pendingResumeSubLang.toLowerCase()
-                )
-              : -1;
-            const defIdx = meta.subtitle_tracks.findIndex((s) => s.is_default);
-            const pick =
-              resumeIdx >= 0
-                ? resumeIdx
-                : defIdx >= 0
-                ? defIdx
-                : meta.subtitle_tracks.length > 0
-                ? 0
-                : -1;
-            if (pick >= 0 && this.activeSubMode === "off") {
-              const st = meta.subtitle_tracks[pick];
-              this.selectSubtitle(pick, this.pgsDocs[st.id] ? "pgs" : this.assDocs[st.id] ? "ass" : "vtt");
-            }
+    if (!useDirect || explicitMetaUrl) {
+      const metaTarget = explicitMetaUrl || resolveRel(src, "metadata.json");
+      try {
+        const r = await this.authedFetch(`${metaTarget}?t=${Date.now()}`);
+        if (r.ok) {
+          const meta = (await r.json()) as BunkaiMetadata;
+          this.meta = meta;
+          this.detectedAes128 = Boolean(meta.encrypted_aes128);
+          if (meta.stealth_mode) this.detectedStealth = true;
+          if (meta.dynamic_stealth_v2) this.detectedStealthV2 = true;
+          if (meta.poster && !this.getAttribute("poster")) {
+            this.#video.poster = this.applyAuthToUrl(resolveRel(src, meta.poster));
           }
-          this.pendingResumeSubLang = "";
-          this.startRafIfNeeded();
-          if (this.menu === "subs" || this.menu === "subs-dual") this.renderMenu();
-        });
-      }
-    } catch { /* metadata optional */ }
+          this.renderLogoOverlay();
+          if (meta.forensic_watermark && !this.getAttribute("watermark")) {
+            this.setWatermark(meta.forensic_watermark);
+          }
+          this.titleEl.textContent = meta.title || "";
+          this.renderChapterGaps();
+          this.syncMediaSession();
+          this.dispatchEvent(new CustomEvent("bunkai:metadata", { detail: meta, bubbles: true, composed: true }));
+
+          void this.loadThumbnails(meta.thumbnails_vtt, src);
+          void this.loadFonts(meta.fonts, src);
+
+          void Promise.all(
+            (meta.subtitle_tracks || []).map(async (st, idx) => {
+              if (st.pgs_uri) {
+                try {
+                  const pgsUrl = resolveRel(src, st.pgs_uri);
+                  const rp = await this.authedFetch(pgsUrl);
+                  if (rp.ok) {
+                    this.pgsDocs[st.id] = { manifest: (await rp.json()) as BunkaiPgsManifest, baseUrl: pgsUrl };
+                  }
+                } catch { /* ignore */ }
+              }
+              if (st.ass_uri) {
+                try {
+                  const ra = await this.authedFetch(resolveRel(src, st.ass_uri));
+                  if (ra.ok) this.assDocs[st.id] = parseAssDocument(await ra.text());
+                } catch { /* ignore */ }
+              }
+              if (st.uri) {
+                try {
+                  const rv = await this.authedFetch(resolveRel(src, st.uri));
+                  if (rv.ok) this.vttDocs[idx] = parseSrtOrVttCues(await rv.text());
+                } catch { /* ignore */ }
+              }
+            })
+          ).then(() => {
+            if (this.pendingResumeSubLang === "off") {
+              this.selectSubtitle(-1, "off");
+            } else {
+              const resumeIdx = this.pendingResumeSubLang
+                ? meta.subtitle_tracks.findIndex(
+                    (s) => s.language.toLowerCase() === this.pendingResumeSubLang.toLowerCase()
+                  )
+                : -1;
+              const defIdx = meta.subtitle_tracks.findIndex((s) => s.is_default);
+              const pick =
+                resumeIdx >= 0
+                  ? resumeIdx
+                  : defIdx >= 0
+                  ? defIdx
+                  : meta.subtitle_tracks.length > 0
+                  ? 0
+                  : -1;
+              if (pick >= 0 && this.activeSubMode === "off") {
+                const st = meta.subtitle_tracks[pick];
+                this.selectSubtitle(pick, this.pgsDocs[st.id] ? "pgs" : this.assDocs[st.id] ? "ass" : "vtt");
+              }
+            }
+            this.pendingResumeSubLang = "";
+            this.startRafIfNeeded();
+            if (this.menu === "subs" || this.menu === "subs-dual") this.renderMenu();
+          });
+        }
+      } catch { /* metadata optional */ }
+    }
+
+    this.applyStandaloneMetaAttrs(src);
 
     if (this.#hls) {
       this.#hls.destroy();
       this.#hls = null;
+    }
+
+    if (useDirect) {
+      this.attachDirectVideo(src);
+      return;
     }
 
     if (!Hls.isSupported()) {
@@ -3093,6 +3805,19 @@ export class BunkaiPlayerElement extends HTMLElement {
 
     hls.on(Hls.Events.ERROR, (_e, data) => {
       if (data.fatal) {
+        if (
+          !this.detectedStealth &&
+          this.getSourceTypeMode() === "auto" &&
+          !this.triedDirectFallback &&
+          (data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+            data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR)
+        ) {
+          this.triedDirectFallback = true;
+          this.#hls?.destroy();
+          this.#hls = null;
+          this.attachDirectVideo(src);
+          return;
+        }
         this.showError(`Stream error: ${data.details}${data.response?.code ? ` (HTTP ${data.response.code})` : ""}`);
       }
     });
@@ -3257,6 +3982,14 @@ export class BunkaiPlayerElement extends HTMLElement {
         this.sendCastCommand({
           type: "LOAD",
           src: this.currentSrc,
+          sourceType: this.isDirectMode ? "video" : "hls",
+          sources: this.isDirectMode && this.directSources.length > 0 ? this.directSources : undefined,
+          subtitles: this.explicitSubtitles || undefined,
+          audioTracks: this.explicitAudioTracks || undefined,
+          skipIntro: this.meta?.skip_intro,
+          skipOutro: this.meta?.skip_outro,
+          thumbnailsVtt: this.meta?.thumbnails_vtt,
+          title: this.meta?.title || "",
           metadataUrl: this.getAttribute("metadata") || "",
           isStealth: this.detectedStealth,
           prefix: vault.streamPrefix,
@@ -3277,7 +4010,9 @@ export class BunkaiPlayerElement extends HTMLElement {
           accent: this.getAttribute("accent") || "#06b6d4",
         });
       } else {
-        const mediaInfo = new win.chrome.cast.media.MediaInfo(this.currentSrc, "application/x-mpegurl");
+        const activeDirect = this.isDirectMode ? this.directSources[this.activeDirectSourceIdx] : undefined;
+        const mimeType = inferMediaMimeType(this.currentSrc, activeDirect?.type);
+        const mediaInfo = new win.chrome.cast.media.MediaInfo(this.currentSrc, mimeType);
         if (this.meta?.title) {
           const md = new win.chrome.cast.media.GenericMediaMetadata();
           md.title = this.meta.title;
@@ -3616,11 +4351,11 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   private updateVolumeIcon() {
-    if (this.#video.muted || this.#video.volume === 0) this.volBtn.innerHTML = ICONS.volMute;
-    else if (this.#video.volume < 0.5) this.volBtn.innerHTML = ICONS.volLow;
+    if (this.userMuted || this.userVolume === 0) this.volBtn.innerHTML = ICONS.volMute;
+    else if (this.userVolume < 0.5) this.volBtn.innerHTML = ICONS.volLow;
     else this.volBtn.innerHTML = ICONS.volHigh;
     this.volBtn.appendChild(this.volBadge);
-    this.volSlider.value = String(this.#video.muted ? 0 : this.#video.volume);
+    this.volSlider.value = String(this.userMuted ? 0 : this.userVolume);
   }
 
   private flashRipple(iconSvg: string) {
@@ -3874,7 +4609,46 @@ export class BunkaiPlayerElement extends HTMLElement {
 
   public setAudioTrack(idx: number) {
     this.activeAudioIdx = idx;
-    if (this.#hls) this.#hls.audioTrack = idx;
+    if (this.#hls) {
+      this.#hls.audioTrack = idx;
+    } else if (this.isDirectMode) {
+      const target = this.audioTracks.find((a) => a.index === idx);
+      if (target?.sidecarSrc) {
+        if (!this.sidecarAudio) {
+          this.sidecarAudio = new Audio();
+          this.sidecarAudio.preload = "auto";
+          this.sidecarAudio.crossOrigin = "anonymous";
+        }
+        const resolvedUrl = this.applyAuthToUrl(target.sidecarSrc);
+        if (this.sidecarAudio.src !== resolvedUrl) {
+          this.sidecarAudio.src = resolvedUrl;
+          this.sidecarAudio.load();
+        }
+        try {
+          this.sidecarAudio.currentTime = this.#video.currentTime || 0;
+          this.sidecarAudio.playbackRate = this.#video.playbackRate || 1;
+        } catch { /* ignore */ }
+        this.applyEffectiveVolume();
+        if (this.audioCtx) this.ensureSidecarWebAudio();
+        if (!this.#video.paused) {
+          void this.sidecarAudio.play().catch(() => {});
+        }
+      } else {
+        if (this.sidecarAudio) {
+          try { this.sidecarAudio.pause(); } catch { /* ignore */ }
+        }
+        const native = (this.#video as HTMLVideoElement & {
+          audioTracks?: { length: number; [i: number]: { enabled?: boolean } };
+        }).audioTracks;
+        if (native && typeof target?.nativeIdx === "number") {
+          for (let i = 0; i < native.length; i++) {
+            native[i].enabled = i === target.nativeIdx;
+          }
+        }
+        this.applyEffectiveVolume();
+      }
+      this.emitEvent("bunkai:track", { kind: "audio", index: idx, label: target?.name || "" });
+    }
     this.syncTrackButtons();
     if (this.castActive && this.castIsCustom) {
       this.sendCastCommand({ type: "SET_AUDIO", index: idx });
@@ -4311,6 +5085,7 @@ export class BunkaiPlayerElement extends HTMLElement {
     }
 
     this.sampleAmbient();
+    this.syncSidecarAudio("drift");
     this.persistResume(false);
     this.renderSubtitles();
     this.updateStatsHud();
@@ -4349,15 +5124,20 @@ export class BunkaiPlayerElement extends HTMLElement {
     const bw = this.#hls?.bandwidthEstimate ? `${(this.#hls.bandwidthEstimate / 1e6).toFixed(1)} Mbps` : "—";
     let origin = "—";
     try { origin = new URL(this.currentSrc).host; } catch { /* ignore */ }
+    const directContainer = this.isDirectMode
+      ? this.currentSrc.startsWith("blob:")
+        ? "Local Blob · Direct"
+        : `${inferMediaMimeType(this.currentSrc, this.directSources[this.activeDirectSourceIdx]?.type).replace(/^video\//, "").toUpperCase()} · Direct`
+      : `${this.meta?.video_codec?.toUpperCase() || "HLS"} · fMP4`;
     const subLabel =
       this.activeSubMode === "off"
         ? "Off"
         : `${this.activeSubMode.toUpperCase()} #${this.activeSubIdx}${this.dualSubMode !== "off" ? ` + Dual #${this.dualSubIdx}` : ""}`;
     this.statsBody.innerHTML = `
       <div class="bp-stats-row"><span>Resolution</span><span>${this.#video.videoWidth}×${this.#video.videoHeight} (${this.activeLevelLabel})</span></div>
-      <div class="bp-stats-row"><span>Codec</span><span>${this.meta?.video_codec?.toUpperCase() || "HLS"} · fMP4</span></div>
+      <div class="bp-stats-row"><span>Codec</span><span>${directContainer}</span></div>
       <div class="bp-stats-row"><span>Encryption</span><span>${this.detectedAes128 ? "AES-128" : "None"}</span></div>
-      <div class="bp-stats-row"><span>Protection</span><span>${this.detectedStealth ? (getVault(this).ecdhPrivateKey ? "Stealth v3 (ECDH Vault)" : this.detectedStealthV2 ? "Stealth v2 (Vault)" : getVault(this).keyGateway ? "Stealth .bin + KeyGW" : "Stealth .bin + AES") : "Standard HLS"}</span></div>
+      <div class="bp-stats-row"><span>Protection</span><span>${this.detectedStealth ? (getVault(this).ecdhPrivateKey ? "Stealth v3 (ECDH Vault)" : this.detectedStealthV2 ? "Stealth v2 (Vault)" : getVault(this).keyGateway ? "Stealth .bin + KeyGW" : "Stealth .bin + AES") : this.isDirectMode ? "Direct Video" : "Standard HLS"}</span></div>
       <div class="bp-stats-row"><span>Bandwidth</span><span>${bw}</span></div>
       <div class="bp-stats-row"><span>Buffer</span><span>${buf.toFixed(1)} s</span></div>
       <div class="bp-stats-row"><span>Audio / Sub</span><span>#${this.activeAudioIdx} / ${subLabel}</span></div>
@@ -4680,10 +5460,11 @@ export class BunkaiPlayerElement extends HTMLElement {
       addHead("Settings");
       const list = document.createElement("div");
       list.className = "bp-pop-list";
-      const curQ =
-        !this.#hls || this.#hls.currentLevel === -1
-          ? `Auto (${this.activeLevelLabel})`
-          : this.activeLevelLabel;
+      const curQ = this.isDirectMode
+        ? this.directSources[this.activeDirectSourceIdx]?.label || this.activeLevelLabel
+        : !this.#hls || this.#hls.currentLevel === -1
+        ? `Auto (${this.activeLevelLabel})`
+        : this.activeLevelLabel;
       const curSpd = this.#video.playbackRate === 1 ? "Normal" : `${this.#video.playbackRate}x`;
       const dspVal = `${this.gainPct}%${this.nightMode ? " · NM" : ""}`;
       const abVal = this.loopA !== null && this.loopB !== null ? `${fmtTime(this.loopA)}–${fmtTime(this.loopB)}` : "Off";
@@ -4827,27 +5608,46 @@ export class BunkaiPlayerElement extends HTMLElement {
       addHead("Quality", "settings");
       const list = document.createElement("div");
       list.className = "bp-pop-list";
-      const cur = this.#hls ? this.#hls.currentLevel : -1;
-      list.appendChild(
-        makeItem(`Auto (${this.activeLevelLabel})`, cur === -1, () => {
-          if (this.#hls) this.#hls.currentLevel = -1;
-          this.setMenu(null);
-        })
-      );
-      (this.#hls?.levels || []).forEach((lv, i) => {
-        const tag = lv.height >= 2000 ? `<span class="bp-tag ass">4K</span>` : lv.height >= 1000 ? `<span class="bp-tag">HD</span>` : "";
+      if (this.isDirectMode) {
+        this.directSources.forEach((ds, i) => {
+          const h = ds.height || 0;
+          const tag = h >= 2000 ? `<span class="bp-tag ass">4K</span>` : h >= 1000 ? `<span class="bp-tag">HD</span>` : "";
+          const br = ds.bitrate_kbps ? `<span>${(ds.bitrate_kbps / 1000).toFixed(1)} Mbps</span>` : "";
+          list.appendChild(
+            makeItem(
+              ds.label || (h ? `${h}p` : `Source ${i + 1}`),
+              i === this.activeDirectSourceIdx,
+              () => {
+                this.switchDirectQuality(i);
+                this.setMenu(null);
+              },
+              `${tag}${br}`
+            )
+          );
+        });
+      } else {
+        const cur = this.#hls ? this.#hls.currentLevel : -1;
         list.appendChild(
-          makeItem(
-            `${lv.height ? lv.height + "p" : "Level " + i}`,
-            cur === i,
-            () => {
-              if (this.#hls) this.#hls.currentLevel = i;
-              this.setMenu(null);
-            },
-            `${tag}<span>${(lv.bitrate / 1e6).toFixed(1)} Mbps</span>`
-          )
+          makeItem(`Auto (${this.activeLevelLabel})`, cur === -1, () => {
+            if (this.#hls) this.#hls.currentLevel = -1;
+            this.setMenu(null);
+          })
         );
-      });
+        (this.#hls?.levels || []).forEach((lv, i) => {
+          const tag = lv.height >= 2000 ? `<span class="bp-tag ass">4K</span>` : lv.height >= 1000 ? `<span class="bp-tag">HD</span>` : "";
+          list.appendChild(
+            makeItem(
+              `${lv.height ? lv.height + "p" : "Level " + i}`,
+              cur === i,
+              () => {
+                if (this.#hls) this.#hls.currentLevel = i;
+                this.setMenu(null);
+              },
+              `${tag}<span>${(lv.bitrate / 1e6).toFixed(1)} Mbps</span>`
+            )
+          );
+        });
+      }
       p.appendChild(list);
       return;
     }
@@ -4911,11 +5711,37 @@ export const BunkaiPlayer = {
     if (opts.castAppId) el.setAttribute("cast-app-id", opts.castAppId);
     if (opts.castTicket) el.setAttribute("cast-ticket", opts.castTicket);
     if (opts.ticketHeader) el.setAttribute("ticket-header", opts.ticketHeader);
+    if (opts.sourceType) el.setAttribute("source-type", opts.sourceType);
+    if (opts.title) el.setAttribute("video-title", opts.title);
+    if (opts.thumbnailsVtt) el.setAttribute("thumbnails-vtt", opts.thumbnailsVtt);
+    if (opts.skipIntro) {
+      el.setAttribute(
+        "skip-intro",
+        typeof opts.skipIntro === "string" ? opts.skipIntro : `${opts.skipIntro.start},${opts.skipIntro.end}`
+      );
+    }
+    if (opts.skipOutro) {
+      el.setAttribute(
+        "skip-outro",
+        typeof opts.skipOutro === "string" ? opts.skipOutro : `${opts.skipOutro.start},${opts.skipOutro.end}`
+      );
+    }
+    if (opts.chapters?.length) el.setAttribute("chapters", JSON.stringify(opts.chapters));
+    if (opts.fonts?.length) el.setAttribute("fonts", JSON.stringify(opts.fonts));
+    if (opts.sources?.length) el.setAttribute("sources", JSON.stringify(opts.sources));
+    if (opts.subtitles?.length) el.setAttribute("subtitles", JSON.stringify(opts.subtitles));
+    if (opts.audioTracks?.length) el.setAttribute("audio-tracks", JSON.stringify(opts.audioTracks));
+    if (opts.allowFileDrop === false) el.setAttribute("allow-file-drop", "false");
     host.innerHTML = "";
     host.appendChild(el);
-    if (opts.authToken || opts.authHeader || opts.gatewayToken || opts.epKey || opts.sessionEndpoint) {
+    const initialSrc =
+      opts.src ||
+      opts.sources?.find((s) => s.is_default)?.src ||
+      opts.sources?.[0]?.src ||
+      "";
+    if (initialSrc && (opts.authToken || opts.authHeader || opts.gatewayToken || opts.epKey || opts.sessionEndpoint)) {
       void el.loadSecureStream({
-        src: opts.src,
+        src: initialSrc,
         metadataUrl: opts.metadataUrl,
         prefix: opts.streamPrefix,
         sessionEndpoint: opts.sessionEndpoint,
@@ -4927,8 +5753,8 @@ export const BunkaiPlayer = {
         authHeader: opts.authHeader,
         autoplay: opts.autoplay,
       });
-    } else {
-      el.setAttribute("src", opts.src);
+    } else if (initialSrc) {
+      el.setAttribute("src", initialSrc);
     }
     return el;
   },

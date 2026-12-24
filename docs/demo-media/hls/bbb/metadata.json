@@ -1,0 +1,71 @@
+{
+  "title": "Big Buck Bunny — Official Trailer (Demuxed fMP4 HLS v7)",
+  "duration": 33,
+  "fps": 25,
+  "video_codec": "h264",
+  "encoder_used": "libx264 (demo)",
+  "segment_duration": 4,
+  "poster": "poster.webp",
+  "thumbnails_vtt": "thumbnails/thumbs.vtt",
+  "resolutions": [
+    {
+      "id": "stream_0",
+      "label": "1080p",
+      "width": 1920,
+      "height": 1080,
+      "bitrate_kbps": 1800,
+      "codec": "avc1.640028",
+      "playlist": "stream_0/playlist.m3u8"
+    },
+    {
+      "id": "stream_1",
+      "label": "480p",
+      "width": 854,
+      "height": 480,
+      "bitrate_kbps": 550,
+      "codec": "avc1.4D401F",
+      "playlist": "stream_1/playlist.m3u8"
+    }
+  ],
+  "audio_tracks": [
+    {
+      "id": "stream_a0",
+      "name": "Original Stereo (AAC)",
+      "language": "eng",
+      "codec": "aac",
+      "channels": 2,
+      "bitrate_kbps": 96,
+      "is_default": true,
+      "playlist": "stream_a0/playlist.m3u8"
+    }
+  ],
+  "subtitle_tracks": [
+    {
+      "id": "tha_0",
+      "name": "ไทย (Styled ASS)",
+      "language": "tha",
+      "format": "ass",
+      "is_default": true,
+      "is_forced": false,
+      "uri": "subtitles/tha_0/sub.vtt",
+      "playlist": "subtitles/tha_0/playlist.m3u8",
+      "ass_uri": "subtitles/tha_0/sub.ass"
+    },
+    {
+      "id": "eng_1",
+      "name": "English (WebVTT)",
+      "language": "eng",
+      "format": "vtt",
+      "is_default": false,
+      "is_forced": false,
+      "uri": "subtitles/eng_1/sub.vtt",
+      "playlist": "subtitles/eng_1/playlist.m3u8"
+    }
+  ],
+  "chapters": [
+    { "id": 0, "title": "Opening Forest", "start": 0, "end": 10 },
+    { "id": 1, "title": "Big Buck Bunny Appears", "start": 10, "end": 22 },
+    { "id": 2, "title": "Finale & Credits", "start": 22, "end": 33 }
+  ],
+  "skip_intro": { "start": 0, "end": 6 }
+}

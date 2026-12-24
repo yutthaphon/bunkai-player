@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="176" height="44" viewBox="0 0 176 44" fill="none">
+  <rect x="1" y="1" width="174" height="42" rx="10" fill="#0a0e17" fill-opacity="0.78" stroke="#06b6d4" stroke-opacity="0.72" stroke-width="1.5"/>
+  <path d="M22 14L33 22L22 30V14Z" fill="#22d3ee"/>
+  <text x="42" y="27" font-family="Plus Jakarta Sans, Segoe UI, sans-serif" font-size="16" font-weight="800" fill="#f8fafc">bunkai<tspan fill="#22d3ee">-player</tspan></text>
+</svg>

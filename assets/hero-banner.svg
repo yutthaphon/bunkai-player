@@ -43,15 +43,15 @@
     <path d="M 84 102 C 114 102, 112 150, 142 150" stroke="#818cf8" stroke-width="1.6" fill="none" stroke-opacity="0.75"/>
 
     <!-- ABR + Audio Lane -->
-    <text x="150" y="14" font-family="Consolas, monospace" font-size="9.2" fill="#7dd3fc">ABR + AUDIO · AV1 / HEVC / 25+ DUBS</text>
+    <text x="150" y="14" font-family="Consolas, monospace" font-size="9.2" fill="#7dd3fc">HLS V7 + DIRECT MP4 / WEBM / MKV</text>
     <rect x="150" y="20" width="52" height="16" rx="4" fill="#1d3557" stroke="#3b82f6" stroke-opacity="0.8"/>
-    <rect x="208" y="20" width="52" height="16" rx="4" fill="#1d3557" stroke="#3b82f6" stroke-opacity="0.8"/>
-    <rect x="266" y="20" width="70" height="16" rx="4" fill="#164e63" stroke="#06b6d4" stroke-opacity="0.8"/>
+    <rect x="208" y="20" width="56" height="16" rx="4" fill="#1d3557" stroke="#3b82f6" stroke-opacity="0.8"/>
+    <rect x="270" y="20" width="66" height="16" rx="4" fill="#164e63" stroke="#06b6d4" stroke-opacity="0.8"/>
     <rect x="342" y="20" width="54" height="16" rx="4" fill="#164e63" stroke="#06b6d4" stroke-opacity="0.8"/>
     <text x="176" y="31" text-anchor="middle" font-family="Consolas, monospace" font-size="8.5" fill="#e0f2fe">2160p</text>
-    <text x="234" y="31" text-anchor="middle" font-family="Consolas, monospace" font-size="8.5" fill="#e0f2fe">1080p</text>
-    <text x="301" y="31" text-anchor="middle" font-family="Consolas, monospace" font-size="8.5" fill="#cffafe">Boost 250%</text>
-    <text x="369" y="31" text-anchor="middle" font-family="Consolas, monospace" font-size="8.5" fill="#cffafe">Night</text>
+    <text x="236" y="31" text-anchor="middle" font-family="Consolas, monospace" font-size="8.5" fill="#e0f2fe">MP4/M4S</text>
+    <text x="303" y="31" text-anchor="middle" font-family="Consolas, monospace" font-size="8.5" fill="#cffafe">Dub Sync</text>
+    <text x="369" y="31" text-anchor="middle" font-family="Consolas, monospace" font-size="8.5" fill="#cffafe">250%</text>
 
     <!-- Subtitles Lane -->
     <text x="150" y="56" font-family="Consolas, monospace" font-size="9.2" fill="#6ee7b7">SUBTITLES · ASS \t() / STACK / DUAL PGS</text>
@@ -98,18 +98,18 @@
   <text x="150" y="90" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="44" font-weight="800" fill="#f1f5f9" letter-spacing="-0.6">bunkai<tspan fill="#22d3ee">-player</tspan></text>
   <g transform="translate(454, 61)">
     <rect width="74" height="26" rx="13" fill="#231a0c" stroke="#f59e0b" stroke-width="1.3"/>
-    <text x="37" y="17.5" text-anchor="middle" font-family="Consolas, monospace" font-size="13" font-weight="700" fill="#fcd34d">v1.2.0</text>
+    <text x="37" y="17.5" text-anchor="middle" font-family="Consolas, monospace" font-size="13" font-weight="700" fill="#fcd34d">v1.3.0</text>
   </g>
 
   <!-- Subtitle -->
   <text x="152" y="122" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="15.5" font-weight="500" fill="#94a3b8">
-    Zero-Dependency &lt;bunkai-player&gt; Web Component for Demuxed fMP4 HLS v7
+    Zero-Dependency &lt;bunkai-player&gt; for Demuxed HLS v7 &amp; Direct MP4 / WebM / MKV
   </text>
 
   <!-- 5 Feature Pills -->
   <g transform="translate(52, 160)" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="600">
     <rect x="0" y="0" width="136" height="30" rx="8" fill="#121d2e" stroke="#3b82f6" stroke-opacity="0.55"/>
-    <text x="68" y="19.5" text-anchor="middle" fill="#93c5fd">AV1 / HEVC / H.264</text>
+    <text x="68" y="19.5" text-anchor="middle" fill="#93c5fd">HLS v7 + Direct MP4</text>
 
     <rect x="146" y="0" width="136" height="30" rx="8" fill="#0c261f" stroke="#10b981" stroke-opacity="0.55"/>
     <text x="214" y="19.5" text-anchor="middle" fill="#6ee7b7">ASS \t() + Dual PGS</text>

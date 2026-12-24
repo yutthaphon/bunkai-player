@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>bunkai-player v1.3.0 — Live Interactive Video Player Demo</title>
+    <meta name="description" content="Try bunkai-player v1.3.0 live with open-source CC BY 3.0 animated films: Direct Multi-Quality MP4 + Sidecar Audio + ASS \t() + Dual Sub, Demuxed fMP4 HLS v7, and Custom URL / Local File Drop." />
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="nav-wrap">
+      <header class="nav-bar">
+        <a class="brand" href="#top">
+          <img src="favicon.svg" alt="" />
+          <span>bunkai<span class="brand-accent">-player</span></span>
+          <span class="ver-pill">v1.3.0</span>
+        </a>
+        <div class="nav-actions">
+          <button id="lang-toggle-btn" type="button" class="btn btn-sm">🌐 English (EN)</button>
+          <a class="btn btn-sm" href="https://github.com/yutthaphon/bunkai-player" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a class="btn btn-sm" href="https://yutthaphon.github.io/BunkaiHLS/" target="_blank" rel="noopener noreferrer" data-en="BunkaiHLS Studio" data-th="โปรแกรม BunkaiHLS">BunkaiHLS Studio</a>
+          <a class="btn btn-primary btn-sm" href="https://github.com/yutthaphon/bunkai-player/releases/latest" target="_blank" rel="noopener noreferrer" data-en="⬇ Release v1.3.0" data-th="⬇ ดาวน์โหลด v1.3.0">⬇ Release v1.3.0</a>
+        </div>
+      </header>
+    </div>
+
+    <main id="top" class="container">
+      <section class="hero">
+        <div class="hero-tags">
+          <span class="tag" data-en="Direct MP4 / WebM / MKV" data-th="ลิงก์ตรง MP4 / WebM / MKV">Direct MP4 / WebM / MKV</span>
+          <span class="tag tag-emerald" data-en="Demuxed fMP4 HLS v7" data-th="สตรีม Demuxed fMP4 HLS v7">Demuxed fMP4 HLS v7</span>
+          <span class="tag tag-amber">CC BY 3.0 Animated Demos</span>
+        </div>
+        <h1 data-en="One player for Direct MP4 links &amp; Demuxed fMP4 HLS v7." data-th="ตัวเล่นเดียวครบทั้งลิงก์ตรง MP4 และสตรีม fMP4 HLS v7">One player for Direct MP4 links &amp; Demuxed fMP4 HLS v7.</h1>
+        <p data-en="Test quality switching (1080p/720p/480p), sidecar M4A audio sync, ASS \t() animations, Dual Subtitles, Ambient Glow, Theater Mode, 4-corner logos, Episodes Drawer, and local video+subtitle drag-and-drop right in your browser." data-th="ลองสลับความละเอียด (1080p/720p/480p), เสียงแยกไฟล์ M4A แบบซิงก์อัตโนมัติ, ซับ ASS \t(), ซับคู่ 2 ภาษา, Ambient Glow, Theater Mode, โลโก้ 4 มุม, Episode Drawer และลากไฟล์วิดีโอ+ซับจากเครื่องมาเล่นได้ทันที">
+          Test quality switching (1080p/720p/480p), sidecar M4A audio sync, ASS \t() animations, Dual Subtitles, Ambient Glow, Theater Mode, 4-corner logos, Episodes Drawer, and local video+subtitle drag-and-drop right in your browser.
+        </p>
+      </section>
+
+      <div class="mode-tabs" role="tablist" aria-label="Demo modes">
+        <button type="button" class="mode-tab active" data-mode="direct" role="tab">
+          <strong data-en="🎬 Direct Multi-Quality MP4 (Sintel)" data-th="🎬 ลิงก์ตรง MP4 หลายความละเอียด (Sintel)">🎬 Direct Multi-Quality MP4 (Sintel)</strong>
+          <span data-en="1080p/720p/480p · Sidecar M4A · ASS \t() · Thumbs" data-th="1080p/720p/480p · เสียง M4A แยก · ASS \t() · พรีวิว">1080p/720p/480p · Sidecar M4A · ASS \t() · Thumbs</span>
+        </button>
+        <button type="button" class="mode-tab" data-mode="hls" role="tab">
+          <strong data-en="⚡ Demuxed fMP4 HLS v7 (Big Buck Bunny)" data-th="⚡ สตรีม fMP4 HLS v7 (Big Buck Bunny)">⚡ Demuxed fMP4 HLS v7 (Big Buck Bunny)</strong>
+          <span data-en=".m4s ABR · metadata.json · Episode Drawer" data-th="ABR .m4s · metadata.json · Episode Drawer"> .m4s ABR · metadata.json · Episode Drawer</span>
+        </button>
+        <button type="button" class="mode-tab" data-mode="custom" role="tab">
+          <strong data-en="🧪 Custom URL &amp; Local File Drop" data-th="🧪 ใส่ลิงก์เอง / ลากไฟล์จากเครื่อง">🧪 Custom URL &amp; Local File Drop</strong>
+          <span data-en="Paste .mp4/.webm/.m3u8 or drop video + .ass/.srt" data-th="วางลิงก์ .mp4/.webm/.m3u8 หรือลากไฟล์+ซับ">Paste .mp4/.webm/.m3u8 or drop video + .ass/.srt</span>
+        </button>
+      </div>
+
+      <section class="stage-card">
+        <div id="playground-panel" class="playground-panel">
+          <div class="pg-row">
+            <input id="custom-url-input" class="pg-input" type="url" placeholder="https://example.com/video.mp4 or https://example.com/master.m3u8" value="demo-media/direct/sintel-720p.mp4" />
+            <button id="custom-load-btn" type="button" class="btn btn-primary btn-sm" data-en="Load URL" data-th="เล่นลิงก์">Load URL</button>
+            <button id="pick-local-btn" type="button" class="btn btn-sm" data-en="Open Local File..." data-th="เปิดไฟล์ในเครื่อง...">Open Local File...</button>
+          </div>
+          <input id="local-video-input" type="file" accept="video/*,.mp4,.mkv,.webm,.mov,.m4v,.ogv,.srt,.ass,.ssa,.vtt" multiple hidden />
+          <p class="pg-hint" data-en="Tip: You can drag &amp; drop a local .mp4/.webm/.mkv video together with .ass/.srt/.vtt subtitle files directly onto the player below." data-th="เคล็ดลับ: สามารถลากไฟล์ .mp4/.webm/.mkv คู่กับไฟล์ซับ .ass/.srt/.vtt วางใส่ตัวเล่นด้านล่างได้ทันทีโดยไม่ต้องอัปโหลด">
+            Tip: You can drag &amp; drop a local .mp4/.webm/.mkv video together with .ass/.srt/.vtt subtitle files directly onto the player below.
+          </p>
+        </div>
+
+        <div class="player-shell">
+          <bunkai-player id="demo-player" fill allow-file-drop="true"></bunkai-player>
+        </div>
+
+        <div class="controls-bar">
+          <div class="pill-group">
+            <span class="pill-label" data-en="Quick Controls:" data-th="ทดสอบด่วน:">Quick Controls:</span>
+            <button id="btn-ambient" type="button" class="opt-btn active" data-en="Ambient Glow" data-th="แสง Ambient">Ambient Glow</button>
+            <button id="btn-dual-sub" type="button" class="opt-btn" data-en="Dual Subtitles" data-th="ซับคู่ 2 ภาษา">Dual Subtitles</button>
+            <button id="btn-theater" type="button" class="opt-btn" data-en="Theater Mode (T)" data-th="โหมดโรงภาพยนตร์ (T)">Theater Mode (T)</button>
+          </div>
+          <div class="pill-group">
+            <span class="pill-label" data-en="Logo Corner:" data-th="มุมโลโก้:">Logo Corner:</span>
+            <button type="button" class="opt-btn" data-logo-pos="top-left">TL</button>
+            <button type="button" class="opt-btn active" data-logo-pos="top-right">TR</button>
+            <button type="button" class="opt-btn" data-logo-pos="bottom-left">BL</button>
+            <button type="button" class="opt-btn" data-logo-pos="bottom-right">BR</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="info-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-en="Live Embed Snippet" data-th="โค้ดสำหรับฝังใช้งานจริง">Live Embed Snippet</h2>
+            <button id="copy-snippet-btn" type="button" class="btn btn-sm" data-en="Copy HTML" data-th="คัดลอกโค้ด">Copy HTML</button>
+          </div>
+          <pre id="live-snippet" class="code-box"></pre>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-en="What's new in v1.3.0" data-th="สิ่งใหม่ใน v1.3.0">What's new in v1.3.0</h2>
+          </div>
+          <ul class="check-list">
+            <li data-en="Native Direct Video Engine (.mp4 / .webm / .mkv / .mov / blob:) with smart auto-fallback from HLS when an extensionless URL isn't a playlist." data-th="เอนจินเล่นลิงก์ตรง (.mp4 / .webm / .mkv / .mov / blob:) พร้อมสลับอัตโนมัติจาก HLS เมื่อ URL ไม่มีนามสกุล">Native Direct Video Engine (.mp4 / .webm / .mkv / .mov / blob:) with smart auto-fallback from HLS when an extensionless URL isn't a playlist.</li>
+            <li data-en="Multi-Quality Direct switching via &lt;source&gt; tags or sources JSON — preserves timestamp, play state, speed, subtitles, and sidecar audio." data-th="สลับความละเอียดลิงก์ตรงผ่านแท็ก &lt;source&gt; หรือ sources JSON โดยจำวินาที ความเร็ว ซับ และเสียงเดิม">Multi-Quality Direct switching via &lt;source&gt; tags or sources JSON — preserves timestamp, play state, speed, subtitles, and sidecar audio.</li>
+            <li data-en="Sidecar External Audio Sync (.m4a/.aac/.opus) routed into the same 250% Boost + Night Mode DSP, plus native video.audioTracks discovery." data-th="รองรับไฟล์เสียงพากย์แยก (.m4a/.aac/.opus) ซิงก์เข้าภาพ MP4 พร้อม Boost 250% และ Night Mode และรองรับ native audioTracks">Sidecar External Audio Sync (.m4a/.aac/.opus) routed into the same 250% Boost + Night Mode DSP, plus native video.audioTracks discovery.</li>
+            <li data-en="Drag &amp; drop local video + companion .ass/.srt/.vtt subtitles in one drop, plus accurate MP4/WebM MIME types for Chromecast &amp; AirPlay." data-th="ลากไฟล์วิดีโอในเครื่องคู่กับซับ .ass/.srt/.vtt วางเล่นได้ทันที พร้อมส่ง MIME type ตรงชนิดไปยัง Chromecast และ AirPlay">Drag &amp; drop local video + companion .ass/.srt/.vtt subtitles in one drop, plus accurate MP4/WebM MIME types for Chromecast &amp; AirPlay.</li>
+          </ul>
+        </div>
+      </section>
+
+      <footer>
+        <span data-en="Demo media: Sintel &amp; Big Buck Bunny trailers © Blender Foundation (CC BY 3.0) — durian.blender.org &amp; peach.blender.org" data-th="วิดีโอตัวอย่าง: เทรลเลอร์ Sintel และ Big Buck Bunny © Blender Foundation (CC BY 3.0) — durian.blender.org และ peach.blender.org">Demo media: Sintel &amp; Big Buck Bunny trailers © Blender Foundation (CC BY 3.0) — durian.blender.org &amp; peach.blender.org</span>
+        <span>bunkai-player v1.3.0 · MIT License</span>
+      </footer>
+    </main>
+
+    <script src="bunkai-player.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

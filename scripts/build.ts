@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -78,8 +78,46 @@ writeFileSync(resolve(distDir, "cast-receiver.js"), receiverJs, "utf8");
 const receiverHtml = readFileSync(resolve(root, "src/cast-receiver.html"), "utf8");
 writeFileSync(resolve(distDir, "cast-receiver.html"), receiverHtml, "utf8");
 
+// Sync standalone player bundle into docs/ when GitHub Pages demo exists
+const docsDir = resolve(root, "docs");
+if (existsSync(docsDir)) {
+  copyFileSync(resolve(distDir, "bunkai-player.js"), resolve(docsDir, "bunkai-player.js"));
+}
+
 // 4. Complete TypeScript definitions (including JSX <bunkai-player> & Window.BunkaiPlayer)
-const dts = `// Type definitions for bunkai-player 1.2.0
+const dts = `// Type definitions for bunkai-player 1.3.0
+
+export type BunkaiSourceType = "auto" | "hls" | "video";
+
+export interface BunkaiDirectSource {
+  src: string;
+  label?: string;
+  height?: number;
+  bitrate_kbps?: number;
+  type?: string;
+  is_default?: boolean;
+}
+
+export interface BunkaiSidecarSubtitle {
+  src: string;
+  label?: string;
+  language?: string;
+  format?: "ass" | "vtt" | "srt" | "pgs";
+  is_default?: boolean;
+  is_forced?: boolean;
+  id?: string;
+}
+
+export interface BunkaiSidecarAudio {
+  src?: string;
+  label?: string;
+  language?: string;
+  codec?: string;
+  channels?: number;
+  bitrate_kbps?: number;
+  is_default?: boolean;
+  id?: string;
+}
 
 export interface BunkaiChapter {
   id: number;
@@ -140,6 +178,7 @@ export interface BunkaiMetadata {
   video_codec: string;
   encoder_used: string;
   segment_duration: number;
+  sources?: BunkaiDirectSource[];
   resolutions: {
     id: string;
     label: string;
@@ -158,6 +197,8 @@ export interface BunkaiMetadata {
     bitrate_kbps: number;
     is_default: boolean;
     playlist: string;
+    src?: string;
+    uri?: string;
   }[];
   subtitle_tracks: {
     id: string;
@@ -185,7 +226,18 @@ export interface BunkaiMetadata {
 }
 
 export interface BunkaiPlayerOptions {
-  src: string;
+  src?: string;
+  sourceType?: BunkaiSourceType;
+  sources?: BunkaiDirectSource[];
+  subtitles?: BunkaiSidecarSubtitle[];
+  audioTracks?: BunkaiSidecarAudio[];
+  fonts?: BunkaiFontMeta[];
+  skipIntro?: { start: number; end: number } | string;
+  skipOutro?: { start: number; end: number } | string;
+  thumbnailsVtt?: string;
+  chapters?: BunkaiChapter[];
+  title?: string;
+  allowFileDrop?: boolean;
   metadataUrl?: string;
   autoplay?: boolean;
   muted?: boolean;
@@ -282,10 +334,20 @@ export declare class BunkaiPlayerElement extends HTMLElement {
   cycleWatermarkPosition(): void;
   loadCatalogFromUrl(url: string): Promise<void>;
   setCatalog(items: BunkaiCatalogEntry[], baseUrl: string): void;
+  setSources(sources: BunkaiDirectSource[], autoLoad?: boolean): void;
+  setSubtitles(subs: BunkaiSidecarSubtitle[]): void;
+  setAudioTracks(tracks: BunkaiSidecarAudio[]): void;
+  switchDirectQuality(idx: number): void;
+  loadLocalVideoFile(file: File, companionSubtitles?: File[]): Promise<void>;
   loadExternalSubtitleFile(file: File): Promise<void>;
   getMetadata(): BunkaiMetadata | null;
   setMenu(next: string | null): void;
 }
+
+export declare function isDirectVideoUrl(url: string, explicitType?: string): boolean;
+export declare function inferMediaMimeType(url: string, explicitType?: string): string;
+export declare function parseTimeRangeAttr(raw: string | null | undefined): { start: number; end: number } | undefined;
+export declare function parseChaptersVtt(vtt: string): BunkaiChapter[];
 
 export declare const BunkaiPlayer: {
   mount(container: HTMLElement | string, opts: BunkaiPlayerOptions): BunkaiPlayerElement;
@@ -361,6 +423,17 @@ declare global {
         "theater-mode"?: "auto" | "event-only" | string;
         "cast-app-id"?: string;
         "cast-ticket"?: string;
+        "source-type"?: BunkaiSourceType | string;
+        sources?: string;
+        subtitles?: string;
+        "audio-tracks"?: string;
+        fonts?: string;
+        "skip-intro"?: string;
+        "skip-outro"?: string;
+        "thumbnails-vtt"?: string;
+        chapters?: string;
+        "video-title"?: string;
+        "allow-file-drop"?: string | boolean;
         [key: string]: any;
       };
     }

@@ -1,0 +1,25 @@
+[
+  {
+    "prefix": "bbb",
+    "title": "Big Buck Bunny — HLS v7 fMP4 Trailer",
+    "duration": 33,
+    "video_codec": "h264",
+    "resolutions": ["1080p", "480p"],
+    "audio_count": 1,
+    "subtitle_count": 2,
+    "master_key": "hls/bbb/master.m3u8",
+    "metadata_key": "hls/bbb/metadata.json",
+    "poster_key": "hls/bbb/poster.webp"
+  },
+  {
+    "prefix": "sintel",
+    "title": "Sintel — Direct MP4 Trailer (1080p)",
+    "duration": 52,
+    "video_codec": "h264",
+    "resolutions": ["1080p", "720p", "480p"],
+    "audio_count": 2,
+    "subtitle_count": 2,
+    "master_key": "direct/sintel-1080p.mp4",
+    "poster_key": "direct/sintel-poster.webp"
+  }
+]

@@ -6,6 +6,14 @@ const CAST_NAMESPACE = "urn:x-cast:com.bunkaihls.player";
 interface CastLoadMessage {
   type: "LOAD" | "PLAY" | "PAUSE" | "SEEK" | "SET_VOLUME" | "SET_AUDIO" | "SET_SUBTITLE" | "STOP";
   src?: string;
+  sourceType?: "auto" | "hls" | "video";
+  sources?: { src: string; label?: string; height?: number; bitrate_kbps?: number; type?: string; is_default?: boolean }[];
+  subtitles?: { src: string; label?: string; language?: string; format?: string; is_default?: boolean }[];
+  audioTracks?: { src?: string; label?: string; language?: string; is_default?: boolean }[];
+  skipIntro?: { start: number; end: number };
+  skipOutro?: { start: number; end: number };
+  thumbnailsVtt?: string;
+  title?: string;
   metadataUrl?: string;
   isStealth?: boolean;
   prefix?: string;
@@ -103,6 +111,31 @@ function applyReceiverPayload(player: BunkaiPlayerElement, msg: CastLoadMessage)
       }
     }, 350);
   };
+
+  if (msg.sourceType) {
+    player.setAttribute("source-type", msg.sourceType);
+  } else {
+    player.removeAttribute("source-type");
+  }
+  if (msg.title) player.setAttribute("video-title", msg.title);
+  if (msg.thumbnailsVtt) player.setAttribute("thumbnails-vtt", msg.thumbnailsVtt);
+  if (msg.skipIntro) player.setAttribute("skip-intro", `${msg.skipIntro.start},${msg.skipIntro.end}`);
+  if (msg.skipOutro) player.setAttribute("skip-outro", `${msg.skipOutro.start},${msg.skipOutro.end}`);
+  if (msg.sources?.length) {
+    player.setAttribute("sources", JSON.stringify(msg.sources));
+  } else {
+    player.removeAttribute("sources");
+  }
+  if (msg.subtitles?.length) {
+    player.setAttribute("subtitles", JSON.stringify(msg.subtitles));
+  } else {
+    player.removeAttribute("subtitles");
+  }
+  if (msg.audioTracks?.length) {
+    player.setAttribute("audio-tracks", JSON.stringify(msg.audioTracks));
+  } else {
+    player.removeAttribute("audio-tracks");
+  }
 
   player.addEventListener("bunkai:metadata", applyTracksOnce, { once: true });
 
@@ -238,6 +271,14 @@ function bootstrapReceiver() {
         applyReceiverPayload(player, {
           type: "LOAD",
           src: custom?.src || contentUrl,
+          sourceType: custom?.sourceType,
+          sources: custom?.sources,
+          subtitles: custom?.subtitles,
+          audioTracks: custom?.audioTracks,
+          skipIntro: custom?.skipIntro,
+          skipOutro: custom?.skipOutro,
+          thumbnailsVtt: custom?.thumbnailsVtt,
+          title: custom?.title,
           metadataUrl: custom?.metadataUrl,
           isStealth: custom?.isStealth ?? /\.bin(\?|$)/i.test(custom?.src || contentUrl),
           prefix: custom?.prefix,
