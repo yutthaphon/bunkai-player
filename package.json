@@ -31,9 +31,11 @@
   },
   "files": [
     "dist",
+    "assets",
     "gateway",
     "examples",
     "README.md",
+    "README.th.md",
     "LICENSE"
   ],
   "keywords": [
