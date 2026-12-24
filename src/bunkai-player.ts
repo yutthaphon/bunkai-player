@@ -9,7 +9,73 @@ import {
   type SubtitleCueSimple,
 } from "./ass";
 import { ICONS } from "./icons";
-import { createBunkaiHlsLoader, installMseHookGuard, isMseTampered } from "./stealth";
+import {
+  createBunkaiHlsLoader,
+  createEphemeralEcdhClient,
+  installMseHookGuard,
+  isMseTampered,
+  unsealEcdhSessionPayload,
+} from "./stealth";
+
+interface VaultEntry {
+  epKey: string;
+  gatewayToken: string;
+  authToken: string;
+  authHeader: string;
+  keyGateway: string;
+  streamPrefix: string;
+  sessionEndpoint: string;
+  pageTicket: string;
+  ticketHeader: string;
+  ecdhPrivateKey: CryptoKey | null;
+  clientPubB64: string;
+  negotiatedPrefix: string;
+  sessionExpiresAt: number;
+  keyFetchCount: number;
+  refreshPromise: Promise<boolean> | null;
+}
+
+const SECURE_VAULT = new WeakMap<BunkaiPlayerElement, VaultEntry>();
+
+function getVault(el: BunkaiPlayerElement): VaultEntry {
+  let v = SECURE_VAULT.get(el);
+  if (!v) {
+    v = {
+      epKey: "",
+      gatewayToken: "",
+      authToken: "",
+      authHeader: "",
+      keyGateway: "",
+      streamPrefix: "",
+      sessionEndpoint: "",
+      pageTicket: "",
+      ticketHeader: "X-Bunkai-Ticket",
+      ecdhPrivateKey: null,
+      clientPubB64: "",
+      negotiatedPrefix: "",
+      sessionExpiresAt: 0,
+      keyFetchCount: 0,
+      refreshPromise: null,
+    };
+    SECURE_VAULT.set(el, v);
+  }
+  return v;
+}
+
+export interface SecureStreamConfig {
+  src: string;
+  metadataUrl?: string;
+  prefix?: string;
+  sessionEndpoint?: string;
+  pageTicket?: string;
+  ticketHeader?: string;
+  keyGateway?: string;
+  epKey?: string;
+  gatewayToken?: string;
+  authToken?: string;
+  authHeader?: string;
+  autoplay?: boolean;
+}
 
 // Layer 4: Lock native MediaSource / SourceBuffer.appendBuffer immediately on script boot
 installMseHookGuard();
@@ -146,10 +212,18 @@ export interface BunkaiPlayerOptions {
   watermarkOpacity?: number;
   catalogUrl?: string;
   sessionEndpoint?: string;
+  ticketHeader?: string;
   nextSrc?: string;
   nextTitle?: string;
   analyticsUrl?: string;
+  ambient?: "on" | "off" | "event-only";
+  theaterMode?: "auto" | "event-only";
+  castAppId?: string;
+  castTicket?: string;
 }
+
+const CAST_NAMESPACE = "urn:x-cast:com.bunkaihls.player";
+const DEFAULT_CAST_APP_ID = "CC1AD845";
 
 interface ThumbCue {
   start: number;
@@ -212,6 +286,18 @@ function resolveRel(baseUrl: string, rel: string): string {
   const cleanBase = baseUrl.split("?")[0];
   const dir = cleanBase.slice(0, cleanBase.lastIndexOf("/") + 1);
   return `${dir}${rel.replace(/^\/+/, "")}`;
+}
+
+function inferPrefixFromSrc(src: string): string {
+  const clean = (src || "").split("?")[0].replace(/\/+$/, "");
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length < 2) return "";
+  const file = parts[parts.length - 1].toLowerCase();
+  if (file === "manifest.bin" || file === "master.m3u8") {
+    const parent = parts[parts.length - 2];
+    if (parent && !parent.includes(":") && parent !== "..") return parent;
+  }
+  return "";
 }
 
 function parseThumbsVtt(vtt: string, vttUrl: string): ThumbCue[] {
@@ -300,14 +386,21 @@ export class BunkaiPlayerElement extends HTMLElement {
     "watermark-opacity",
     "catalog-url",
     "session-endpoint",
+    "page-ticket",
+    "ticket-header",
     "next-src",
     "next-title",
     "analytics-url",
     "theater",
+    "ambient",
+    "theater-mode",
+    "cast-app-id",
+    "cast-ticket",
   ];
 
-  private shadow: ShadowRoot;
-  private video!: HTMLVideoElement;
+  #shadow: ShadowRoot;
+  private root!: HTMLDivElement;
+  #video!: HTMLVideoElement;
   private subStage!: HTMLDivElement;
   private titleEl!: HTMLDivElement;
   private centerPlay!: HTMLButtonElement;
@@ -356,7 +449,7 @@ export class BunkaiPlayerElement extends HTMLElement {
   private fsBtn!: HTMLButtonElement;
   private menuPopover!: HTMLDivElement;
 
-  private hls: Hls | null = null;
+  #hls: Hls | null = null;
   private meta: BunkaiMetadata | null = null;
   private currentSrc = "";
   private videoRect = { width: 854, height: 480 };
@@ -385,11 +478,13 @@ export class BunkaiPlayerElement extends HTMLElement {
   private logoEl!: HTMLAnchorElement;
   private logoImg!: HTMLImageElement;
   private explicitLogoCfg: BunkaiLogoOverlay | null | undefined = undefined;
-  private wmEl!: HTMLDivElement;
-  private wmText = "";
-  private wmTimer: number | null = null;
-  private wmObserver: MutationObserver | null = null;
+  #wmEl!: HTMLDivElement;
+  #wmText = "";
+  #wmLocked = false;
+  #wmTimer: number | null = null;
+  #wmObserver: MutationObserver | null = null;
   private epBtn!: HTMLButtonElement;
+  private epBackdrop!: HTMLDivElement;
   private epDrawer!: HTMLDivElement;
   private epListEl!: HTMLDivElement;
   private catalogItems: BunkaiCatalogEntry[] = [];
@@ -399,17 +494,47 @@ export class BunkaiPlayerElement extends HTMLElement {
   // Thumbnails
   private thumbCues: ThumbCue[] = [];
 
-  // Gestures (Hold-for-2x + Double-tap zones)
+  // Gestures (Hold-for-2x / Rewind + Touch overlay + Double-tap zones)
+  private pendingPlayPromise: Promise<void> | null = null;
+  private lastPointerType: "mouse" | "touch" | "pen" = "mouse";
   private holdTimer: number | null = null;
   private isHold2x = false;
+  private isHoldRewind = false;
+  private wasPlayingBeforeHold = false;
+  private holdRewindRaf: number | null = null;
+  private holdRewindLastTs = 0;
+  private holdRewindLastSeekTs = 0;
+  private holdRewindTargetTime = 0;
+  private lastHoldEndTime = 0;
   private prevRateBeforeHold = 1;
   private holdStartX = 0;
   private holdStartY = 0;
+  private tapDownX = 0;
+  private tapDownY = 0;
+  private tapMoved = false;
+  private singleTapTimer: number | null = null;
+  private mouseClickTimer: number | null = null;
+  private suppressClickTimer: number | null = null;
   private suppressNextClick = false;
   private spaceHeld = false;
   private spaceHoldTimer: number | null = null;
   private lastTapTime = 0;
   private lastTapX = 0;
+  private lastTapY = 0;
+  private seekStreakCount = 0;
+  private seekStreakDir: -1 | 0 | 1 = 0;
+  private seekStreakTimer: number | null = null;
+  private pseudoFs = false;
+  private wasNativeFs = false;
+  private pushedFsHistory = false;
+  private forcedLandscape = false;
+  private activeLogoSizePx = 22;
+  private orientTimers: number[] = [];
+  private lastViewportLandscape: boolean | null = null;
+  private onFsChangeBound = () => this.handleFullscreenChange();
+  private onOrientChangeBound = () => this.scheduleOrientationSettle();
+  private onPopStateBound = () => this.handlePopState();
+  private onDocPointerDownBound = (e: PointerEvent) => this.handleDocPointerDown(e);
 
   // Web Audio DSP
   private audioCtx: AudioContext | null = null;
@@ -429,10 +554,29 @@ export class BunkaiPlayerElement extends HTMLElement {
   private ambientCanvas: HTMLCanvasElement | null = null;
   private ambientCtx: CanvasRenderingContext2D | null = null;
   private lastAmbientSample = 0;
+  private ambSmoothA: [number, number, number] | null = null;
+  private ambSmoothB: [number, number, number] | null = null;
+
+  // Cast / AirPlay Remote Session
+  private castBannerEl!: HTMLDivElement;
+  private castBannerTxt!: HTMLSpanElement;
+  private castSession: any = null;
+  private castContext: any = null;
+  private castActive = false;
+  private castIsCustom = false;
+  private castSdkPromise: Promise<any> | null = null;
+  private castRemoteState = { currentTime: 0, duration: 0, paused: true, muted: false };
+  private castMsgListenerBound = (_ns: string, msg: string) => this.handleCastMessage(msg);
 
   // Up Next & Auto-Resume & Analytics
   private nextSrc = "";
   private nextTitle = "";
+  private nextPrefix = "";
+  private pendingNextPrefix = "";
+  private pendingResumeAudioLang = "";
+  private pendingResumeSubLang = "";
+  private resumeAudioApplied = false;
+  private attrLoadScheduled = false;
   private upnextDismissed = false;
   private upnextTimer: number | null = null;
   private upnextLeft = 5;
@@ -458,7 +602,7 @@ export class BunkaiPlayerElement extends HTMLElement {
 
   constructor() {
     super();
-    this.shadow = this.attachShadow({ mode: "open" });
+    this.#shadow = this.attachShadow({ mode: "closed" });
     this.renderShell();
   }
 
@@ -466,40 +610,95 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.classList.add("is-paused", "controls-shown");
     this.tabIndex = 0;
     this.bindEvents();
+    document.addEventListener("pointerdown", this.onDocPointerDownBound, { capture: true });
     this.ro = new ResizeObserver(() => this.recomputeSubRect());
     this.ro.observe(this);
     const accent = this.getAttribute("accent");
     if (accent) this.style.setProperty("--bp-accent", accent);
     const poster = this.getAttribute("poster");
-    if (poster) this.video.poster = poster;
+    if (poster) this.#video.poster = poster;
     this.nextSrc = this.getAttribute("next-src") || "";
     this.nextTitle = this.getAttribute("next-title") || "";
+    const ambAttr = (this.getAttribute("ambient") || "").trim().toLowerCase();
+    if (ambAttr === "off" || ambAttr === "false") {
+      this.ambientEnabled = false;
+    }
     this.theaterOn = this.hasAttribute("theater") && this.getAttribute("theater") !== "false";
     this.theaterBtn.innerHTML = this.theaterOn ? ICONS.theaterExit : ICONS.theater;
+    this.classList.toggle("is-theater", this.theaterOn);
+    this.theaterBtn.classList.toggle("is-on", this.theaterOn);
     this.detectCastSupport();
     this.loadSavedSubStyle();
     this.applyLogoFromAttrOrMeta();
     const wmAttr = this.getAttribute("watermark") || "";
     if (wmAttr) this.setWatermark(wmAttr);
+    this.#scrubSensitiveAttrs();
     const catAttr = this.getAttribute("catalog-url") || "";
     if (catAttr) void this.loadCatalogFromUrl(catAttr);
 
     const src = this.getAttribute("src");
     if (src && src !== this.currentSrc) {
-      void this.load(src, this.getAttribute("metadata") || undefined);
+      this.scheduleAttrLoad();
     }
+  }
+
+  private scheduleAttrLoad() {
+    if (this.attrLoadScheduled) return;
+    this.attrLoadScheduled = true;
+    queueMicrotask(() => {
+      this.attrLoadScheduled = false;
+      if (!this.isConnected) return;
+      this.#scrubSensitiveAttrs();
+      const src = this.getAttribute("src");
+      if (src && src !== this.currentSrc) {
+        void this.load(src, this.getAttribute("metadata") || undefined);
+      }
+    });
   }
 
   disconnectedCallback() {
     this.ro?.disconnect();
     this.ro = null;
     this.clearHideTimer();
+    this.clearOrientTimers();
+    this.clearTapTimers();
     this.stopRaf();
     this.stopUpnext();
     this.clearHold();
     this.stopWatermarkGuard();
-    this.hls?.destroy();
-    this.hls = null;
+    document.removeEventListener("fullscreenchange", this.onFsChangeBound);
+    document.removeEventListener("webkitfullscreenchange", this.onFsChangeBound);
+    this.#video?.removeEventListener("webkitendfullscreen", this.onFsChangeBound);
+    window.removeEventListener("popstate", this.onPopStateBound);
+    document.removeEventListener("pointerdown", this.onDocPointerDownBound, { capture: true });
+    try {
+      screen.orientation?.removeEventListener?.("change", this.onOrientChangeBound);
+    } catch { /* ignore */ }
+    window.removeEventListener("orientationchange", this.onOrientChangeBound);
+    window.visualViewport?.removeEventListener("resize", this.onOrientChangeBound);
+    window.removeEventListener("resize", this.onOrientChangeBound);
+    if (this.pseudoFs) {
+      this.pseudoFs = false;
+      this.classList.remove("is-pseudo-fs");
+      document.documentElement.classList.remove("bunkai-pseudo-fs");
+      document.documentElement.style.overflow = "";
+    }
+    document.documentElement.classList.remove("bunkai-pseudo-fs");
+    if (this.forcedLandscape) {
+      this.forcedLandscape = false;
+      this.classList.remove("is-forced-landscape");
+    }
+    try {
+      (screen.orientation as unknown as { unlock?: () => void })?.unlock?.();
+    } catch { /* ignore */ }
+    if (this.castSession) {
+      try {
+        this.castSession.removeMessageListener?.(CAST_NAMESPACE, this.castMsgListenerBound);
+      } catch { /* ignore */ }
+      this.castSession = null;
+    }
+    this.#hls?.destroy();
+    this.#hls = null;
     if (this.audioCtx) {
       void this.audioCtx.close().catch(() => {});
       this.audioCtx = null;
@@ -507,15 +706,15 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   attributeChangedCallback(name: string, _old: string | null, val: string | null) {
-    if (!this.video) return;
+    if (!this.#video) return;
     if (name === "accent" && val) {
       this.style.setProperty("--bp-accent", val);
     } else if (name === "poster") {
-      this.video.poster = val || "";
+      this.#video.poster = val || "";
     } else if (name === "src" && val && val !== this.currentSrc) {
-      void this.load(val, this.getAttribute("metadata") || undefined);
+      this.scheduleAttrLoad();
     } else if (name === "muted") {
-      this.video.muted = val !== null && val !== "false";
+      this.#video.muted = val !== null && val !== "false";
       this.updateVolumeIcon();
     } else if (name === "next-src") {
       this.nextSrc = val || "";
@@ -526,11 +725,54 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.theaterOn = val !== null && val !== "false";
       this.theaterBtn.innerHTML = this.theaterOn ? ICONS.theaterExit : ICONS.theater;
       this.theaterBtn.classList.toggle("is-on", this.theaterOn);
+      this.classList.toggle("is-theater", this.theaterOn);
+      if (!this.theaterOn) {
+        this.classList.remove("is-standalone-theater");
+      }
+    } else if (name === "ambient") {
+      const lower = (val || "").trim().toLowerCase();
+      if (lower === "off" || lower === "false") {
+        this.setAmbientEnabled(false);
+      } else {
+        this.setAmbientEnabled(true);
+        if (lower === "event-only") {
+          this.removeAttribute("data-ambient-active");
+        }
+      }
+    } else if (name === "cast-app-id") {
+      this.detectCastSupport();
     } else if (name === "logo-src" || name === "logo-position" || name === "logo-opacity" || name === "logo-size" || name === "logo-href") {
       this.explicitLogoCfg = undefined;
       this.applyLogoFromAttrOrMeta();
     } else if (name === "watermark" || name === "watermark-opacity") {
+      if (name === "watermark" && this.#wmLocked && !(val || "").trim()) {
+        return;
+      }
       this.setWatermark(this.getAttribute("watermark") || "");
+    } else if (
+      name === "ep-key" ||
+      name === "gateway-token" ||
+      name === "auth-token" ||
+      name === "auth-header" ||
+      name === "page-ticket"
+    ) {
+      if (val) {
+        const v = getVault(this);
+        if (name === "ep-key") v.epKey = val.trim();
+        else if (name === "gateway-token") v.gatewayToken = val.trim();
+        else if (name === "auth-token") v.authToken = val.trim();
+        else if (name === "auth-header") v.authHeader = val.trim();
+        else if (name === "page-ticket") v.pageTicket = val.trim();
+        this.removeAttribute(name);
+      }
+    } else if (name === "ticket-header" && val) {
+      getVault(this).ticketHeader = val.trim() || "X-Bunkai-Ticket";
+    } else if (name === "key-gateway" && val) {
+      getVault(this).keyGateway = val.trim();
+    } else if (name === "stream-prefix" && val) {
+      getVault(this).streamPrefix = val.trim();
+    } else if (name === "session-endpoint" && val) {
+      getVault(this).sessionEndpoint = val.trim();
     } else if (name === "catalog-url" && val) {
       void this.loadCatalogFromUrl(val);
     }
@@ -585,8 +827,8 @@ export class BunkaiPlayerElement extends HTMLElement {
         cfg = {
           uri: attrSrc,
           position: this.getAttribute("logo-position")?.trim() || "top-right",
-          opacity: Number(this.getAttribute("logo-opacity") || "0.9") || 0.9,
-          size_px: Number(this.getAttribute("logo-size") || "44") || 44,
+          opacity: Number(this.getAttribute("logo-opacity") || "0.8") || 0.8,
+          size_px: Number(this.getAttribute("logo-size") || "22") || 22,
           href: this.getAttribute("logo-href")?.trim() || "",
         };
       } else if (this.meta?.logo_overlay?.uri) {
@@ -602,8 +844,8 @@ export class BunkaiPlayerElement extends HTMLElement {
       : "top-right";
     const resolved = this.currentSrc ? resolveRel(this.currentSrc, cfg.uri) : cfg.uri;
     this.logoImg.src = resolved;
-    this.logoImg.style.height = `${Math.max(20, Math.min(120, cfg.size_px || 44))}px`;
-    this.logoEl.style.opacity = String(Math.max(0.1, Math.min(1, cfg.opacity ?? 0.9)));
+    this.activeLogoSizePx = Math.max(12, Math.min(64, cfg.size_px || 22));
+    this.logoEl.style.opacity = String(Math.max(0.1, Math.min(1, cfg.opacity ?? 0.8)));
     this.logoEl.dataset.pos = pos;
     if (cfg.href) {
       this.logoEl.href = cfg.href;
@@ -615,71 +857,232 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.logoEl.classList.add("is-static");
     }
     this.logoEl.classList.add("show");
+    this.updateLogoLayout();
+  }
+
+  private updateLogoLayout() {
+    if (!this.logoEl || !this.logoImg) return;
+    const rw = this.videoRect.width || 0;
+    const rh = this.videoRect.height || 0;
+    if (rw <= 0 || rh <= 0) return;
+    const cw = this.root?.clientWidth || this.clientWidth || rw;
+    const ch = this.root?.clientHeight || this.clientHeight || rh;
+    const insetX = Math.max(10, Math.round((cw - rw) / 2 + Math.max(10, rw * 0.018)));
+    const insetY = Math.max(10, Math.round((ch - rh) / 2 + Math.max(10, rh * 0.024)));
+    const scaledH = Math.round(
+      Math.max(13, Math.min(this.activeLogoSizePx * 1.35, (rh / 540) * this.activeLogoSizePx))
+    );
+    const maxW = Math.round(Math.max(64, Math.min(165, rw * 0.135)));
+    this.logoImg.style.height = `${scaledH}px`;
+    this.logoImg.style.maxWidth = `${maxW}px`;
+    this.logoEl.style.setProperty("--bp-logo-x", `${insetX}px`);
+    this.logoEl.style.setProperty("--bp-logo-y", `${insetY}px`);
+  }
+
+  #scrubSensitiveAttrs() {
+    const v = getVault(this);
+    const epk = this.getAttribute("ep-key")?.trim();
+    if (epk) { v.epKey = epk; this.removeAttribute("ep-key"); }
+    const gt = this.getAttribute("gateway-token")?.trim();
+    if (gt) { v.gatewayToken = gt; this.removeAttribute("gateway-token"); }
+    const at = this.getAttribute("auth-token")?.trim();
+    if (at) { v.authToken = at; this.removeAttribute("auth-token"); }
+    const ah = this.getAttribute("auth-header")?.trim();
+    if (ah) { v.authHeader = ah; this.removeAttribute("auth-header"); }
+    const pt = this.getAttribute("page-ticket")?.trim();
+    if (pt) { v.pageTicket = pt; this.removeAttribute("page-ticket"); }
+    const th = this.getAttribute("ticket-header")?.trim();
+    if (th) v.ticketHeader = th;
+    const kg = this.getAttribute("key-gateway")?.trim();
+    if (kg) v.keyGateway = kg;
+    const sp = this.getAttribute("stream-prefix")?.trim();
+    if (sp) v.streamPrefix = sp;
+    const se = this.getAttribute("session-endpoint")?.trim();
+    if (se) v.sessionEndpoint = se;
+  }
+
+  async #negotiateSecureSession(
+    sessionEndpoint: string,
+    prefix: string,
+    pageTicket?: string
+  ): Promise<boolean> {
+    const v = getVault(this);
+    if (v.refreshPromise && v.negotiatedPrefix === prefix) {
+      return v.refreshPromise;
+    }
+    const task = (async () => {
+      const ecdh = await createEphemeralEcdhClient();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      const ticketVal = pageTicket ?? v.pageTicket;
+      if (ticketVal) {
+        headers[v.ticketHeader || "X-Bunkai-Ticket"] = ticketVal;
+      }
+      const sr = await fetch(sessionEndpoint, {
+        method: "POST",
+        headers,
+        cache: "no-store",
+        credentials: "same-origin",
+        body: JSON.stringify({ prefix, client_pub: ecdh.clientPubB64 }),
+      });
+      if (!sr.ok) {
+        throw new Error(`Session HTTP ${sr.status}`);
+      }
+      const sj = (await sr.json()) as {
+        v?: number;
+        server_pub?: string;
+        iv?: string;
+        sealed?: string;
+        token?: string;
+        expires_in?: number;
+        key_gateway?: string;
+        ep_key?: string;
+      };
+      v.streamPrefix = prefix;
+      v.negotiatedPrefix = prefix;
+      v.sessionEndpoint = sessionEndpoint;
+      if (pageTicket !== undefined) v.pageTicket = pageTicket;
+      v.ecdhPrivateKey = ecdh.privateKey;
+      v.clientPubB64 = ecdh.clientPubB64;
+      v.keyFetchCount = 0;
+      const ttlSec = typeof sj.expires_in === "number" && sj.expires_in > 0 ? sj.expires_in : 90;
+      v.sessionExpiresAt = Date.now() + ttlSec * 1000;
+      if (sj.key_gateway) v.keyGateway = sj.key_gateway;
+      if (sj.token) v.gatewayToken = sj.token;
+      if (sj.server_pub && sj.iv && sj.sealed) {
+        const opened = await unsealEcdhSessionPayload(
+          ecdh.privateKey,
+          sj.server_pub,
+          sj.iv,
+          sj.sealed,
+          prefix
+        );
+        v.epKey = opened.ep_key || "";
+      } else {
+        v.epKey = sj.ep_key || "";
+      }
+      this.removeAttribute("ep-key");
+      this.removeAttribute("gateway-token");
+      this.removeAttribute("auth-token");
+      this.removeAttribute("page-ticket");
+      return true;
+    })();
+    v.negotiatedPrefix = prefix;
+    v.refreshPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (v.refreshPromise === task) v.refreshPromise = null;
+    }
+  }
+
+  public async loadSecureStream(cfg: SecureStreamConfig): Promise<void> {
+    const v = getVault(this);
+    v.streamPrefix = cfg.prefix || v.streamPrefix || inferPrefixFromSrc(cfg.src);
+    if (cfg.sessionEndpoint) v.sessionEndpoint = cfg.sessionEndpoint;
+    if (cfg.pageTicket !== undefined) v.pageTicket = cfg.pageTicket;
+    if (cfg.ticketHeader) v.ticketHeader = cfg.ticketHeader.trim() || "X-Bunkai-Ticket";
+    if (cfg.keyGateway !== undefined) v.keyGateway = cfg.keyGateway;
+    if (cfg.epKey !== undefined) v.epKey = cfg.epKey;
+    if (cfg.gatewayToken !== undefined) v.gatewayToken = cfg.gatewayToken;
+    if (cfg.authToken !== undefined) v.authToken = cfg.authToken;
+    if (cfg.authHeader !== undefined) v.authHeader = cfg.authHeader;
+    if (cfg.autoplay) this.setAttribute("autoplay", "true");
+    else this.removeAttribute("autoplay");
+    await this.load(cfg.src, cfg.metadataUrl);
   }
 
   public setWatermark(text: string) {
-    this.wmText = text.trim();
-    if (!this.wmEl) return;
-    if (!this.wmText) {
+    const next = text.trim();
+    if (!next) {
+      if (this.#wmLocked && this.#wmText) {
+        return;
+      }
+      this.#wmText = "";
+      if (!this.#wmEl) return;
       this.stopWatermarkGuard();
-      this.wmEl.classList.remove("show");
+      this.#wmEl.classList.remove("show");
       return;
     }
-    this.wmEl.textContent = this.wmText;
+    if (this.#wmLocked && this.#wmText && next !== this.#wmText) {
+      return;
+    }
+    this.#wmText = next;
+    this.#wmLocked = true;
+    if (!this.#wmEl) return;
+    this.#wmEl.textContent = this.#wmText;
     const op = Number(this.getAttribute("watermark-opacity") || "0.32") || 0.32;
-    this.wmEl.style.opacity = String(Math.max(0.1, Math.min(0.8, op)));
-    this.wmEl.classList.add("show");
+    this.#wmEl.style.opacity = String(Math.max(0.18, Math.min(0.85, op)));
+    this.#wmEl.classList.add("show");
     this.cycleWatermarkPosition();
     this.startWatermarkGuard();
   }
 
   public cycleWatermarkPosition() {
-    if (!this.wmEl) return;
+    if (!this.#wmEl) return;
     const left = Math.round(10 + Math.random() * 58);
     const top = Math.round(14 + Math.random() * 58);
-    this.wmEl.style.left = `${left}%`;
-    this.wmEl.style.top = `${top}%`;
+    this.#wmEl.style.left = `${left}%`;
+    this.#wmEl.style.top = `${top}%`;
   }
 
   private startWatermarkGuard() {
-    if (this.wmTimer === null) {
-      this.wmTimer = window.setInterval(() => this.cycleWatermarkPosition(), 10_000);
+    if (this.#wmTimer === null) {
+      this.#wmTimer = window.setInterval(() => this.cycleWatermarkPosition(), 10_000);
     }
-    const root = this.shadow.querySelector(".bp-root");
-    if (!root || this.wmObserver) return;
-    this.wmObserver = new MutationObserver(() => {
-      if (!this.wmText) return;
-      const cur = this.shadow.querySelector(".bp-watermark") as HTMLDivElement | null;
+    const root = this.#shadow.querySelector(".bp-root");
+    if (!root || this.#wmObserver) return;
+    this.#wmObserver = new MutationObserver(() => {
+      if (!this.#wmText) return;
+      const cur = this.#shadow.querySelector(".bp-watermark") as HTMLDivElement | null;
+      const cs = cur ? getComputedStyle(cur) : null;
       const hidden =
         !cur ||
         !cur.isConnected ||
         !cur.classList.contains("show") ||
         cur.style.display === "none" ||
         cur.style.visibility === "hidden" ||
-        Number(cur.style.opacity || "1") < 0.05;
+        Number(cur.style.opacity || "1") < 0.16 ||
+        (cs &&
+          (cs.display === "none" ||
+            cs.visibility === "hidden" ||
+            Number(cs.opacity || "1") < 0.16 ||
+            (cs.clipPath && cs.clipPath !== "none") ||
+            parseFloat(cs.fontSize || "13") < 9 ||
+            /scale\(\s*0/i.test(cs.transform || "") ||
+            cur.textContent?.trim() !== this.#wmText));
       if (hidden) {
         if (!cur || !cur.isConnected) {
-          root.appendChild(this.wmEl);
+          root.appendChild(this.#wmEl);
         }
-        this.wmEl.textContent = this.wmText;
-        this.wmEl.classList.add("show");
-        this.wmEl.style.display = "block";
-        this.wmEl.style.visibility = "visible";
-        this.wmEl.style.opacity = "0.32";
-        this.pause();
+        this.#wmEl.textContent = this.#wmText;
+        this.#wmEl.classList.add("show");
+        this.#wmEl.style.display = "block";
+        this.#wmEl.style.visibility = "visible";
+        const restoredOp = Number(this.getAttribute("watermark-opacity") || "0.32") || 0.32;
+        this.#wmEl.style.opacity = String(Math.max(0.18, Math.min(0.85, restoredOp)));
+        this.#wmEl.style.clipPath = "none";
+        this.#wmEl.style.transform = "none";
+        this.#wmEl.style.fontSize = "13px";
+        this.safePause();
         this.showToast("Protected stream: Watermark tamper blocked", undefined, 4000);
       }
     });
-    this.wmObserver.observe(root, { childList: true, attributes: true, subtree: true, attributeFilter: ["style", "class"] });
+    this.#wmObserver.observe(root, {
+      childList: true,
+      attributes: true,
+      characterData: true,
+      subtree: true,
+      attributeFilter: ["style", "class"],
+    });
   }
 
   private stopWatermarkGuard() {
-    if (this.wmTimer !== null) {
-      window.clearInterval(this.wmTimer);
-      this.wmTimer = null;
+    if (this.#wmTimer !== null) {
+      window.clearInterval(this.#wmTimer);
+      this.#wmTimer = null;
     }
-    this.wmObserver?.disconnect();
-    this.wmObserver = null;
+    this.#wmObserver?.disconnect();
+    this.#wmObserver = null;
   }
 
   public async loadCatalogFromUrl(url: string) {
@@ -702,15 +1105,108 @@ export class BunkaiPlayerElement extends HTMLElement {
     if (this.epBtn) {
       this.epBtn.style.display = items.length > 0 ? "inline-flex" : "none";
     }
+    if (this.currentSrc) this.syncNextFromCatalog(this.currentSrc);
     this.renderEpisodeDrawer();
+  }
+
+  private syncNextFromCatalog(src: string) {
+    if (this.getAttribute("next-src")) return;
+    if (this.catalogItems.length === 0) return;
+    const curClean = src.split("?")[0];
+    const curPrefix = getVault(this).streamPrefix || inferPrefixFromSrc(src);
+    const idx = this.catalogItems.findIndex((item) => {
+      const itemClean = this.resolveCatalogUrl(item.master_key).split("?")[0];
+      return itemClean === curClean || (Boolean(curPrefix) && item.prefix === curPrefix);
+    });
+    if (idx >= 0 && idx + 1 < this.catalogItems.length) {
+      const nxt = this.catalogItems[idx + 1];
+      this.nextSrc = this.resolveCatalogUrl(nxt.master_key);
+      this.nextTitle = nxt.title;
+      this.nextPrefix = nxt.prefix || "";
+    } else if (idx === this.catalogItems.length - 1) {
+      this.nextSrc = "";
+      this.nextTitle = "";
+      this.nextPrefix = "";
+    }
+  }
+
+  private handleDocPointerDown(e: PointerEvent) {
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    const insideHost = path.length > 0 ? path.includes(this) : this.contains(e.target as Node);
+    if (!insideHost) {
+      if (this.isEpDrawerOpen()) this.closeEpDrawer();
+      if (this.menu !== null) this.setMenu(null);
+      this.ctxMenu?.classList.remove("show");
+    }
+  }
+
+  private resolveCatalogUrl(rawKey: string): string {
+    const trimmed = (rawKey || "").trim();
+    if (!trimmed) return "";
+    if (
+      /^https?:\/\//i.test(trimmed) ||
+      trimmed.startsWith("data:") ||
+      trimmed.startsWith("blob:")
+    ) {
+      return trimmed;
+    }
+    if (trimmed.startsWith("/")) {
+      try {
+        return new URL(trimmed, window.location.origin).toString();
+      } catch {
+        return trimmed;
+      }
+    }
+    return this.catalogBaseUrl
+      ? `${this.catalogBaseUrl}/${trimmed.replace(/^\/+/, "")}`
+      : trimmed;
+  }
+
+  private isEpDrawerOpen(): boolean {
+    return Boolean(this.epDrawer?.classList.contains("open"));
+  }
+
+  private openEpDrawer() {
+    if (!this.epDrawer) return;
+    if (this.menu !== null) this.setMenu(null);
+    this.ctxMenu?.classList.remove("show");
+    this.renderEpisodeDrawer();
+    this.epDrawer.classList.add("open");
+    this.epBackdrop?.classList.add("open");
+    this.clearHideTimer();
+    this.classList.add("controls-shown");
+    this.classList.remove("is-idle");
+    requestAnimationFrame(() => {
+      const activeEl = this.epListEl?.querySelector<HTMLElement>(".bp-ep-item.active");
+      activeEl?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  private closeEpDrawer() {
+    if (!this.epDrawer || !this.epDrawer.classList.contains("open")) return;
+    this.epDrawer.classList.remove("open");
+    this.epBackdrop?.classList.remove("open");
+    this.pokeControls();
+  }
+
+  private toggleEpDrawer() {
+    if (this.isEpDrawerOpen()) this.closeEpDrawer();
+    else this.openEpDrawer();
   }
 
   private renderEpisodeDrawer() {
     if (!this.epListEl) return;
     this.epListEl.innerHTML = "";
+    const curClean = this.currentSrc.split("?")[0];
+    const curPrefix =
+      getVault(this).streamPrefix || this.getAttribute("stream-prefix")?.trim() || "";
     for (const item of this.catalogItems) {
-      const itemUrl = `${this.catalogBaseUrl}/${item.master_key.replace(/^\/+/, "")}`;
-      const isCur = itemUrl === this.currentSrc.split("?")[0];
+      const itemUrl = this.resolveCatalogUrl(item.master_key);
+      const metaUrl = item.metadata_key ? this.resolveCatalogUrl(item.metadata_key) : undefined;
+      const posterUrl = item.poster_key ? this.resolveCatalogUrl(item.poster_key) : "";
+      const isCur =
+        (Boolean(curClean) && itemUrl.split("?")[0] === curClean) ||
+        (Boolean(curPrefix) && Boolean(item.prefix) && item.prefix === curPrefix);
       let savedPct = 0;
       const raw = safeGetStorage(`bunkai:resume:${itemUrl}`);
       if (raw) {
@@ -731,7 +1227,6 @@ export class BunkaiPlayerElement extends HTMLElement {
       btn.className = `bp-ep-item ${isCur ? "active" : ""}`;
       btn.innerHTML = `
         <div class="bp-ep-poster">
-          ${item.poster_key ? `<img src="${this.catalogBaseUrl}/${item.poster_key.replace(/^\/+/, "")}" alt="" loading="lazy" />` : ICONS.play}
           <span class="bp-ep-badge">${badge}</span>
           <span class="bp-ep-dur">${fmtTime(item.duration)}</span>
           ${savedPct > 0 ? `<div class="bp-ep-prog"><span style="width:${savedPct}%"></span></div>` : ""}
@@ -741,36 +1236,64 @@ export class BunkaiPlayerElement extends HTMLElement {
           <div class="bp-ep-meta">${(item.resolutions || []).length} ABR · ${item.audio_count || 0}A · ${item.subtitle_count || 0}S${savedPct > 0 ? ` · ${savedPct}%` : ""}</div>
         </div>
       `;
+      const posterDiv = btn.querySelector(".bp-ep-poster") as HTMLDivElement;
+      if (posterUrl) {
+        const img = document.createElement("img");
+        img.referrerPolicy = "strict-origin";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.alt = "";
+        img.addEventListener(
+          "error",
+          () => {
+            img.remove();
+            posterDiv.insertAdjacentHTML("afterbegin", ICONS.play);
+          },
+          { once: true }
+        );
+        img.src = posterUrl;
+        posterDiv.insertBefore(img, posterDiv.firstChild);
+      } else {
+        posterDiv.insertAdjacentHTML("afterbegin", ICONS.play);
+      }
       (btn.querySelector(".bp-ep-name") as HTMLDivElement).textContent = item.title;
       btn.addEventListener("click", async () => {
-        this.epDrawer.classList.remove("open");
-        const sessApi = this.getAttribute("session-endpoint")?.trim();
-        if (sessApi && item.master_key.endsWith(".bin")) {
+        this.closeEpDrawer();
+        const ev = new CustomEvent("bunkai:episode-select", {
+          detail: { prefix: item.prefix, src: itemUrl, metadataUrl: metaUrl, title: item.title },
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+        });
+        if (!this.dispatchEvent(ev)) {
+          return;
+        }
+        const v = getVault(this);
+        v.streamPrefix = item.prefix || "";
+        const sessApi = v.sessionEndpoint || this.getAttribute("session-endpoint")?.trim();
+        if (sessApi && /\.bin(\?|$)/i.test(itemUrl)) {
           try {
-            const sr = await fetch(`${sessApi}?prefix=${encodeURIComponent(item.prefix)}`, { cache: "no-store" });
-            if (sr.ok) {
-              const sj = (await sr.json()) as { token?: string; key_gateway?: string; ep_key?: string };
-              if (sj.key_gateway) this.setAttribute("key-gateway", sj.key_gateway);
-              this.setAttribute("stream-prefix", item.prefix);
-              if (sj.token) this.setAttribute("gateway-token", sj.token);
-              if (sj.ep_key) this.setAttribute("ep-key", sj.ep_key);
-              else this.removeAttribute("ep-key");
-            }
+            await this.#negotiateSecureSession(sessApi, item.prefix, v.pageTicket);
           } catch { /* ignore */ }
         } else {
+          v.epKey = "";
+          v.gatewayToken = "";
+          v.ecdhPrivateKey = null;
+          v.clientPubB64 = "";
           this.removeAttribute("ep-key");
         }
-        this.emitEvent("bunkai:episode-select", { prefix: item.prefix, src: itemUrl, title: item.title });
-        void this.load(itemUrl);
+        await this.load(itemUrl, metaUrl);
+        void this.safePlay();
         this.renderEpisodeDrawer();
       });
       this.epListEl.appendChild(btn);
     }
   }
 
-  public setNextEpisode(src: string, title: string) {
+  public setNextEpisode(src: string, title: string, prefix = "") {
     this.nextSrc = src;
     this.nextTitle = title;
+    this.nextPrefix = prefix;
     this.upnextDismissed = false;
     this.stopUpnext();
   }
@@ -778,6 +1301,10 @@ export class BunkaiPlayerElement extends HTMLElement {
   public setAmbientEnabled(enabled: boolean) {
     this.ambientEnabled = enabled;
     if (!enabled) {
+      if (this.ambientCanvas) this.ambientCanvas.style.opacity = "0";
+      this.removeAttribute("data-ambient-active");
+      this.ambSmoothA = null;
+      this.ambSmoothB = null;
       this.dispatchEvent(
         new CustomEvent("bunkai:ambient", {
           detail: { enabled: false, primary: "0,0,0", secondary: "0,0,0" },
@@ -789,13 +1316,19 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   private renderShell() {
-    this.shadow.innerHTML = `
+    this.#shadow.innerHTML = `
       <style>${PLAYER_CSS}</style>
       <div class="bp-root">
+        <canvas class="bp-ambient-canvas" width="32" height="18" aria-hidden="true"></canvas>
         <video class="bp-video" playsinline crossorigin="anonymous" controlslist="nodownload noplaybackrate"></video>
         <div class="bp-sub-stage"></div>
-        <a class="bp-logo-overlay is-static" data-pos="top-right"><img alt="Logo" /></a>
+        <div class="bp-cast-banner" role="status">
+          <span class="bp-cast-txt">Casting</span>
+          <button type="button" class="bp-cast-stop">Disconnect</button>
+        </div>
+        <a class="bp-logo-overlay is-static" data-pos="top-right"><img alt="Logo" referrerpolicy="strict-origin" /></a>
         <div class="bp-watermark" aria-hidden="true"></div>
+        <div class="bp-ep-backdrop" aria-hidden="true"></div>
         <div class="bp-ep-drawer" role="dialog" aria-label="Episodes">
           <div class="bp-ep-head">
             <span>Episodes</span>
@@ -823,7 +1356,7 @@ export class BunkaiPlayerElement extends HTMLElement {
           <div class="bp-stats-body"></div>
         </div>
 
-        <button class="bp-center-play" type="button" aria-label="Play">${ICONS.play}</button>
+        <button class="bp-center-play is-play-icon" type="button" aria-label="Play">${ICONS.play}</button>
         <div class="bp-spinner" aria-hidden="true"></div>
         <div class="bp-ripple" aria-hidden="true"></div>
         <div class="bp-error" role="alert"></div>
@@ -899,7 +1432,7 @@ export class BunkaiPlayerElement extends HTMLElement {
                 ${ICONS.camera}
               </button>
               <button class="bp-btn bp-btn-episodes" type="button" aria-label="Episodes" title="Episodes" style="display:none">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+                ${ICONS.chapters}
               </button>
               <button class="bp-btn bp-btn-gear" type="button" aria-label="Settings">
                 ${ICONS.gear}
@@ -923,12 +1456,19 @@ export class BunkaiPlayerElement extends HTMLElement {
       </div>
     `;
 
-    const q = <T extends HTMLElement>(s: string) => this.shadow.querySelector(s) as T;
-    this.video = q(".bp-video");
+    const q = <T extends HTMLElement>(s: string) => this.#shadow.querySelector(s) as T;
+    this.root = q(".bp-root");
+    this.ambientCanvas = q(".bp-ambient-canvas") as HTMLCanvasElement;
+    this.ambientCtx = this.ambientCanvas.getContext("2d", { willReadFrequently: true });
+    this.#video = q(".bp-video");
     this.subStage = q(".bp-sub-stage");
+    this.castBannerEl = q(".bp-cast-banner");
+    this.castBannerTxt = q(".bp-cast-txt");
+    q(".bp-cast-stop").addEventListener("click", () => this.disconnectCast());
     this.logoEl = q(".bp-logo-overlay") as HTMLAnchorElement;
     this.logoImg = q(".bp-logo-overlay img") as HTMLImageElement;
-    this.wmEl = q(".bp-watermark");
+    this.#wmEl = q(".bp-watermark");
+    this.epBackdrop = q(".bp-ep-backdrop");
     this.epDrawer = q(".bp-ep-drawer");
     this.epListEl = q(".bp-ep-list");
     this.epBtn = q(".bp-btn-episodes");
@@ -983,22 +1523,185 @@ export class BunkaiPlayerElement extends HTMLElement {
     if (!document.pictureInPictureEnabled) {
       this.pipBtn.style.display = "none";
     }
+    const blockedCapture = () => {
+      throw new DOMException("Protected stream", "NotAllowedError");
+    };
+    for (const k of ["captureStream", "mozCaptureStream"] as const) {
+      try {
+        Object.defineProperty(this.#video, k, {
+          value: blockedCapture,
+          writable: false,
+          configurable: false,
+        });
+      } catch { /* already locked */ }
+    }
   }
 
   private detectCastSupport() {
-    const v = this.video as HTMLVideoElement & {
+    const v = this.#video as HTMLVideoElement & {
       remote?: { state?: string; prompt?: () => Promise<void> };
       webkitShowPlaybackTargetPicker?: () => void;
     };
-    const canCast = Boolean(v.remote?.prompt || v.webkitShowPlaybackTargetPicker);
+    if (!this.#video.dataset.airplayBound) {
+      this.#video.dataset.airplayBound = "1";
+      this.#video.addEventListener("webkitplaybacktargetavailabilitychanged", (ev: Event) => {
+        const avail = (ev as Event & { availability?: string }).availability === "available";
+        if (avail) this.castBtn.style.display = "inline-flex";
+      });
+      this.#video.addEventListener("webkitcurrentplaybacktargetiswireless", () => {
+        const wireless = Boolean((this.#video as HTMLVideoElement & { webkitCurrentPlaybackTargetIsWireless?: boolean }).webkitCurrentPlaybackTargetIsWireless);
+        this.castBtn.classList.toggle("is-on", wireless);
+      });
+    }
+    const win = window as Window & { chrome?: unknown };
+    const isSecure = location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1";
+    const canCastSdk = Boolean(win.chrome && isSecure) || Boolean(this.getAttribute("cast-app-id")?.trim());
+    const canCast = Boolean(canCastSdk || v.remote?.prompt || v.webkitShowPlaybackTargetPicker);
     this.castBtn.style.display = canCast ? "inline-flex" : "none";
   }
 
+  private ensureCastSenderSdk(appId: string): Promise<any> {
+    if (this.castSdkPromise) return this.castSdkPromise;
+    this.castSdkPromise = new Promise((resolve, reject) => {
+      const win = window as any;
+      const initFramework = () => {
+        try {
+          const castFw = win.cast?.framework;
+          const chromeCast = win.chrome?.cast;
+          if (!castFw || !chromeCast) {
+            reject(new Error("Cast framework unavailable"));
+            return;
+          }
+          const ctx = castFw.CastContext.getInstance();
+          ctx.setOptions({
+            receiverApplicationId: appId,
+            autoJoinPolicy: chromeCast.AutoJoinPolicy.ORIGIN_SCOPED,
+          });
+          this.castContext = ctx;
+          ctx.addEventListener(castFw.CastContextEventType.SESSION_STATE_CHANGED, (ev: any) => {
+            const state = ev?.sessionState;
+            if (state === castFw.SessionState.SESSION_ENDED || state === castFw.SessionState.SESSION_END_FAILED) {
+              this.onCastSessionEnded();
+            } else if (state === castFw.SessionState.SESSION_STARTED || state === castFw.SessionState.SESSION_RESUMED) {
+              this.attachCastSession(ctx.getCurrentSession?.());
+            }
+          });
+          resolve(ctx);
+        } catch (err) {
+          reject(err);
+        }
+      };
+
+      if (win.cast?.framework?.CastContext) {
+        initFramework();
+        return;
+      }
+      const prevCb = win.__onGCastApiAvailable;
+      win.__onGCastApiAvailable = (isAvailable: boolean) => {
+        if (typeof prevCb === "function") prevCb(isAvailable);
+        if (isAvailable) initFramework();
+        else reject(new Error("Google Cast SDK not available"));
+      };
+      if (!document.querySelector('script[data-bunkai-cast-sdk="1"]')) {
+        const s = document.createElement("script");
+        s.src = "https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1";
+        s.async = true;
+        s.dataset.bunkaiCastSdk = "1";
+        s.onerror = () => reject(new Error("Failed loading Cast Sender SDK"));
+        document.head.appendChild(s);
+      }
+    }).catch((err) => {
+      this.castSdkPromise = null;
+      throw err;
+    });
+    return this.castSdkPromise;
+  }
+
+  private attachCastSession(session: any) {
+    if (!session) return;
+    if (this.castSession && this.castSession !== session) {
+      try {
+        this.castSession.removeMessageListener?.(CAST_NAMESPACE, this.castMsgListenerBound);
+      } catch { /* ignore */ }
+    }
+    this.castSession = session;
+    this.castActive = true;
+    this.castBtn.classList.add("is-on");
+    const devName = session.getCastDevice?.()?.friendlyName || "TV";
+    this.castBannerTxt.textContent = `Casting to ${devName}`;
+    this.castBannerEl.classList.add("show");
+    try {
+      session.addMessageListener?.(CAST_NAMESPACE, this.castMsgListenerBound);
+    } catch { /* ignore */ }
+  }
+
+  private onCastSessionEnded() {
+    if (this.castSession) {
+      try {
+        this.castSession.removeMessageListener?.(CAST_NAMESPACE, this.castMsgListenerBound);
+      } catch { /* ignore */ }
+    }
+    const resumeAt = this.castRemoteState.currentTime;
+    this.castSession = null;
+    this.castActive = false;
+    this.castIsCustom = false;
+    this.castBtn.classList.remove("is-on");
+    this.castBannerEl.classList.remove("show");
+    if (resumeAt > 1 && this.#video) {
+      try {
+        this.#video.currentTime = resumeAt;
+      } catch { /* ignore */ }
+    }
+  }
+
+  private sendCastCommand(payload: Record<string, unknown>) {
+    if (!this.castActive || !this.castIsCustom || !this.castSession) return;
+    try {
+      void this.castSession.sendMessage?.(CAST_NAMESPACE, payload);
+    } catch { /* ignore */ }
+  }
+
+  private handleCastMessage(raw: string) {
+    try {
+      const msg = JSON.parse(raw) as {
+        type?: string;
+        currentTime?: number;
+        duration?: number;
+        paused?: boolean;
+        muted?: boolean;
+      };
+      if (msg.type === "STATE") {
+        const cur = Number(msg.currentTime) || 0;
+        const dur = Number(msg.duration) || this.getDuration();
+        const paused = Boolean(msg.paused);
+        this.castRemoteState = { currentTime: cur, duration: dur, paused, muted: Boolean(msg.muted) };
+        const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
+        this.scrubInput.max = String(dur || 100);
+        this.scrubInput.value = String(cur);
+        this.scrubFill.style.width = `${pct}%`;
+        this.scrubThumb.style.left = `${pct}%`;
+        this.timeEl.innerHTML = `${fmtTime(cur)} <span>/ ${fmtTime(dur)}</span>`;
+        this.playBtn.innerHTML = paused ? ICONS.play : ICONS.pause;
+      }
+    } catch { /* ignore malformed message */ }
+  }
+
+  public disconnectCast() {
+    if (this.castSession) {
+      try {
+        this.sendCastCommand({ type: "STOP" });
+        this.castSession.endSession?.(true);
+      } catch { /* ignore */ }
+    }
+    this.onCastSessionEnded();
+  }
+
   private applyAuthToUrl(url: string): string {
-    const token = this.getAttribute("auth-token")?.trim();
+    const v = getVault(this);
+    const token = v.authToken || this.getAttribute("auth-token")?.trim();
     if (!token) return url;
     // When using a signed key gateway without explicit auth-token separation, keep S3 URLs clean & cacheable.
-    if (this.getAttribute("key-gateway")?.trim() && !this.getAttribute("gateway-token")?.trim()) {
+    if ((v.keyGateway || this.getAttribute("key-gateway")?.trim()) && !(v.gatewayToken || this.getAttribute("gateway-token")?.trim())) {
       return url;
     }
     try {
@@ -1014,7 +1717,8 @@ export class BunkaiPlayerElement extends HTMLElement {
   private async authedFetch(url: string, init?: RequestInit): Promise<Response> {
     const finalUrl = this.applyAuthToUrl(url);
     const headers = new Headers(init?.headers);
-    const authHdr = this.getAttribute("auth-header")?.trim();
+    const v = getVault(this);
+    const authHdr = v.authHeader || this.getAttribute("auth-header")?.trim();
     if (authHdr) {
       headers.set("Authorization", authHdr);
     }
@@ -1069,10 +1773,28 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   private bindEvents() {
-    this.addEventListener("mousemove", () => this.pokeControls());
-    this.addEventListener("touchstart", () => this.pokeControls(), { passive: true });
+    this.addEventListener(
+      "pointerdown",
+      (e) => {
+        if (e.pointerType === "mouse" || e.pointerType === "touch" || e.pointerType === "pen") {
+          this.lastPointerType = e.pointerType;
+        }
+      },
+      { capture: true }
+    );
+    this.addEventListener("pointermove", (e) => {
+      if (e.pointerType === "mouse") {
+        this.lastPointerType = "mouse";
+        this.pokeControls();
+      }
+    });
+    this.#shadow.querySelector(".bp-chrome")?.addEventListener("pointerdown", () => {
+      if (this.classList.contains("controls-shown")) {
+        this.pokeControls(3500);
+      }
+    });
     this.addEventListener("mouseleave", () => {
-      if (!this.video.paused && !this.menu && !this.isScrubbing) {
+      if (!this.#video.paused && !this.menu && !this.isScrubbing) {
         this.hideControlsNow();
       }
     });
@@ -1080,6 +1802,18 @@ export class BunkaiPlayerElement extends HTMLElement {
     // Layer 4: Custom anti-download context menu (replaces browser "Save video as...")
     this.addEventListener("contextmenu", (e) => {
       e.preventDefault();
+      const pt = (e as PointerEvent).pointerType;
+      if (
+        pt === "touch" ||
+        pt === "pen" ||
+        this.lastPointerType !== "mouse" ||
+        this.isHoldActive() ||
+        this.holdTimer !== null ||
+        performance.now() - this.lastHoldEndTime < 600
+      ) {
+        this.ctxMenu.classList.remove("show");
+        return;
+      }
       const rect = this.getBoundingClientRect();
       const x = Math.min(Math.max(8, e.clientX - rect.left), Math.max(8, rect.width - 220));
       const y = Math.min(Math.max(8, e.clientY - rect.top), Math.max(8, rect.height - 140));
@@ -1095,7 +1829,7 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.ctxMenu.style.top = `${y}px`;
       this.ctxMenu.classList.add("show");
     });
-    this.shadow.addEventListener("click", (e) => {
+    this.#shadow.addEventListener("click", (e) => {
       const target = e.target as HTMLElement | null;
       if (!target?.closest?.(".bp-ctx-menu")) {
         this.ctxMenu.classList.remove("show");
@@ -1143,85 +1877,182 @@ export class BunkaiPlayerElement extends HTMLElement {
       if (file) void this.loadExternalSubtitleFile(file);
     });
 
-    // Hold-for-2x Speed gesture on video surface
-    this.video.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 && e.pointerType === "mouse") return;
+    // Directional Hold gesture on video surface (Left = 2x Rewind, Right = 2x Forward)
+    this.#video.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (e.pointerType === "mouse" || e.pointerType === "touch" || e.pointerType === "pen") {
+        this.lastPointerType = e.pointerType;
+      }
       this.holdStartX = e.clientX;
       this.holdStartY = e.clientY;
+      this.tapDownX = e.clientX;
+      this.tapDownY = e.clientY;
+      this.tapMoved = false;
       this.clearHold();
-      if (!this.video.paused && !this.menu) {
+      if (!this.menu) {
         this.holdTimer = window.setTimeout(() => {
-          this.isHold2x = true;
-          this.suppressNextClick = true;
-          this.prevRateBeforeHold = this.video.playbackRate;
-          this.video.playbackRate = 2;
-          this.speedPill.classList.add("show");
+          this.holdTimer = null;
+          if (this.tapMoved || this.menu) return;
+          const { frac } = this.getLocalHorizontalFrac(this, this.holdStartX, this.holdStartY);
+          if (frac < 0.5) {
+            if ((this.#video.currentTime || 0) > 0.05) {
+              this.startHoldRewind();
+            }
+          } else if (!this.#video.paused) {
+            this.isHold2x = true;
+            this.suppressNextClick = true;
+            this.prevRateBeforeHold = this.#video.playbackRate;
+            this.#video.playbackRate = 2;
+            this.speedPill.innerHTML = `${ICONS.bolt}<span>2× Speed</span>${ICONS.fastFwd}`;
+            this.speedPill.classList.add("show");
+            this.centerPlay.classList.add("hidden");
+          }
         }, 320);
       }
     });
-    this.video.addEventListener("pointermove", (e) => {
-      if (this.holdTimer !== null && !this.isHold2x) {
-        if (Math.hypot(e.clientX - this.holdStartX, e.clientY - this.holdStartY) > 14) {
+    this.#video.addEventListener("pointermove", (e) => {
+      if (Math.hypot(e.clientX - this.tapDownX, e.clientY - this.tapDownY) > 14) {
+        this.tapMoved = true;
+        if (this.holdTimer !== null && !this.isHoldActive()) {
           this.clearHold();
         }
       }
     });
-    const endHold = () => this.clearHold();
-    this.video.addEventListener("pointerup", endHold);
-    this.video.addEventListener("pointercancel", endHold);
-
-    // Click & Double-Tap zones (left 30% -10s, center 40% FS, right 30% +10s)
-    this.video.addEventListener("click", (e) => {
-      if (this.suppressNextClick) {
-        this.suppressNextClick = false;
+    this.#video.addEventListener("pointerup", (e) => {
+      if (this.isHoldActive()) {
+        this.clearHold();
+        this.armSuppressClick();
         return;
       }
+      this.clearHold();
+      if (!this.isTouchEvent(e)) return;
+      this.armSuppressClick();
+      if (this.tapMoved) return;
       if (this.menu) {
         this.setMenu(null);
         return;
       }
-      if (e.pointerType === "touch") {
-        const now = performance.now();
-        if (now - this.lastTapTime < 280 && Math.abs(e.clientX - this.lastTapX) < 120) {
-          this.handleZoneDoubleTap(e.clientX);
-          this.lastTapTime = 0;
-          return;
-        }
-        this.lastTapTime = now;
-        this.lastTapX = e.clientX;
+      if (this.ctxMenu.classList.contains("show")) {
+        this.ctxMenu.classList.remove("show");
+        return;
       }
-      this.togglePlay();
+      const now = performance.now();
+      const { frac } = this.getLocalHorizontalFrac(this, e.clientX, e.clientY);
+      // Consecutive streak taps (-20s, -30s / +20s, +30s)
+      if (
+        this.seekStreakCount > 0 &&
+        ((this.seekStreakDir === -1 && frac < 0.45) || (this.seekStreakDir === 1 && frac > 0.55))
+      ) {
+        if (this.singleTapTimer !== null) {
+          window.clearTimeout(this.singleTapTimer);
+          this.singleTapTimer = null;
+        }
+        this.seekStreakCount += 1;
+        this.lastTapTime = 0;
+        this.seek(this.#video.currentTime + this.seekStreakDir * 10);
+        this.flashRipple(this.seekStreakDir === -1 ? ICONS.back10 : ICONS.fwd10);
+        this.showToast(
+          this.seekStreakDir === -1 ? `−${this.seekStreakCount * 10}s` : `+${this.seekStreakCount * 10}s`,
+          undefined,
+          1100
+        );
+        this.armSeekStreakReset();
+        return;
+      }
+      if (
+        now - this.lastTapTime < 280 &&
+        Math.hypot(e.clientX - this.lastTapX, e.clientY - this.lastTapY) < 120
+      ) {
+        if (this.singleTapTimer !== null) {
+          window.clearTimeout(this.singleTapTimer);
+          this.singleTapTimer = null;
+        }
+        this.lastTapTime = 0;
+        this.handleZoneDoubleTap(e.clientX, e.clientY, true);
+        return;
+      }
+      this.lastTapTime = now;
+      this.lastTapX = e.clientX;
+      this.lastTapY = e.clientY;
+      if (this.singleTapTimer !== null) {
+        window.clearTimeout(this.singleTapTimer);
+      }
+      this.singleTapTimer = window.setTimeout(() => {
+        this.singleTapTimer = null;
+        this.toggleTouchControlsOverlay();
+      }, 250);
     });
-    this.video.addEventListener("dblclick", (e) => {
-      this.handleZoneDoubleTap(e.clientX);
+    this.#video.addEventListener("pointercancel", () => this.clearHold());
+
+    // Desktop mouse click & double-click zones (touch taps handled in pointerup above)
+    this.#video.addEventListener("click", (e) => {
+      if (this.suppressNextClick) {
+        this.suppressNextClick = false;
+        if (this.suppressClickTimer !== null) {
+          window.clearTimeout(this.suppressClickTimer);
+          this.suppressClickTimer = null;
+        }
+        return;
+      }
+      if (this.isTouchEvent(e)) return;
+      if (this.menu) {
+        this.setMenu(null);
+        return;
+      }
+      if (this.mouseClickTimer !== null) {
+        window.clearTimeout(this.mouseClickTimer);
+      }
+      this.mouseClickTimer = window.setTimeout(() => {
+        this.mouseClickTimer = null;
+        this.togglePlay();
+      }, 210);
+    });
+    this.#video.addEventListener("dblclick", (e) => {
+      if (this.isTouchEvent(e)) return;
+      if (this.mouseClickTimer !== null) {
+        window.clearTimeout(this.mouseClickTimer);
+        this.mouseClickTimer = null;
+      }
+      this.handleZoneDoubleTap(e.clientX, e.clientY, false);
     });
 
-    this.centerPlay.addEventListener("click", () => this.togglePlay());
+    this.centerPlay.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.togglePlay();
+    });
     this.playBtn.addEventListener("click", () => this.togglePlay());
-    this.shadow.querySelector(".bp-btn-back")?.addEventListener("click", () => {
-      this.seek(this.video.currentTime - 10);
+    this.#shadow.querySelector(".bp-btn-back")?.addEventListener("click", () => {
+      this.seek(this.#video.currentTime - 10);
       this.flashRipple(ICONS.back10);
     });
-    this.shadow.querySelector(".bp-btn-fwd")?.addEventListener("click", () => {
-      this.seek(this.video.currentTime + 10);
+    this.#shadow.querySelector(".bp-btn-fwd")?.addEventListener("click", () => {
+      this.seek(this.#video.currentTime + 10);
       this.flashRipple(ICONS.fwd10);
     });
-    this.epBtn.addEventListener("click", () => {
-      this.renderEpisodeDrawer();
-      this.epDrawer.classList.toggle("open");
+    this.epBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.toggleEpDrawer();
     });
-    this.shadow.querySelector(".bp-ep-close")?.addEventListener("click", () => {
-      this.epDrawer.classList.remove("open");
+    this.#shadow.querySelector(".bp-ep-close")?.addEventListener("click", () => {
+      this.closeEpDrawer();
+    });
+    this.epBackdrop.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+    });
+    this.epBackdrop.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeEpDrawer();
     });
 
     this.volBtn.addEventListener("click", () => {
-      this.video.muted = !this.video.muted;
+      this.#video.muted = !this.#video.muted;
       this.updateVolumeIcon();
     });
     this.volSlider.addEventListener("input", () => {
       const v = Number(this.volSlider.value);
-      this.video.volume = v;
-      this.video.muted = v === 0;
+      this.#video.volume = v;
+      this.#video.muted = v === 0;
       this.updateVolumeIcon();
     });
 
@@ -1256,20 +2087,20 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.theaterBtn.addEventListener("click", () => this.toggleTheater());
     this.pipBtn.addEventListener("click", () => void this.togglePiP());
     this.fsBtn.addEventListener("click", () => this.toggleFullscreen());
-    this.shadow.querySelector(".bp-stats-close")?.addEventListener("click", () => {
+    this.#shadow.querySelector(".bp-stats-close")?.addEventListener("click", () => {
       this.showStats = false;
       this.statsHud.classList.remove("show");
     });
 
-    this.shadow.querySelector(".bp-upnext-play")?.addEventListener("click", () => this.triggerNextEpisode());
-    this.shadow.querySelector(".bp-upnext-cancel")?.addEventListener("click", () => {
+    this.#shadow.querySelector(".bp-upnext-play")?.addEventListener("click", () => this.triggerNextEpisode());
+    this.#shadow.querySelector(".bp-upnext-cancel")?.addEventListener("click", () => {
       this.upnextDismissed = true;
       this.stopUpnext();
     });
 
     this.skipBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const t = this.video.currentTime;
+      const t = this.#video.currentTime;
       const kind = this.skipBtn.dataset.kind;
       if (this.meta?.skip_intro && ((t >= this.meta.skip_intro.start - 0.5 && t < this.meta.skip_intro.end) || kind === "intro")) {
         this.skipBtn.dataset.kind = "";
@@ -1301,8 +2132,7 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.seek(Number(this.scrubInput.value));
     });
     this.scrubWrap.addEventListener("mousemove", (e) => {
-      const rect = this.scrubWrap.getBoundingClientRect();
-      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const { frac, width } = this.getLocalHorizontalFrac(this.scrubWrap, e.clientX, e.clientY);
       const dur = this.getDuration();
       if (dur <= 0) return;
       const sec = frac * dur;
@@ -1319,7 +2149,7 @@ export class BunkaiPlayerElement extends HTMLElement {
         this.hoverThumb.classList.remove("has-img");
       }
       const half = tc ? Math.max(84, tc.w / 2 + 4) : 52;
-      this.hoverCard.style.left = `${Math.max(half, Math.min(rect.width - half, frac * rect.width))}px`;
+      this.hoverCard.style.left = `${Math.max(half, Math.min(width - half, frac * width))}px`;
       this.hoverCard.classList.add("show");
     });
     this.scrubWrap.addEventListener("mouseleave", () => {
@@ -1327,48 +2157,50 @@ export class BunkaiPlayerElement extends HTMLElement {
     });
 
     // Video lifecycle
-    this.video.addEventListener("play", () => {
+    this.#video.addEventListener("play", () => {
+      if (this.isHoldRewind) return;
       this.hasStarted = true;
       this.classList.remove("is-paused");
-      this.centerPlay.classList.add("hidden");
       this.playBtn.innerHTML = ICONS.pause;
       this.playBtn.setAttribute("aria-label", "Pause");
-      this.pokeControls();
+      this.pokeControls(this.lastPointerType !== "mouse" ? 1800 : 2500);
       this.startRafIfNeeded();
       this.syncMediaSession();
       this.emitState(true);
-      this.emitEvent("bunkai:play", { currentTime: this.video.currentTime || 0, duration: this.getDuration() }, true);
+      this.emitEvent("bunkai:play", { currentTime: this.#video.currentTime || 0, duration: this.getDuration() }, true);
     });
-    this.video.addEventListener("pause", () => {
+    this.#video.addEventListener("pause", () => {
+      if (this.isHoldRewind) return;
       this.classList.add("is-paused");
       this.classList.add("controls-shown");
       this.classList.remove("is-idle");
       this.clearHideTimer();
       this.stopRaf();
-      if (!this.menu) this.centerPlay.classList.remove("hidden");
-      this.playBtn.innerHTML = this.video.ended ? ICONS.replay : ICONS.play;
+      this.syncCenterPlayButton();
+      this.playBtn.innerHTML = this.#video.ended ? ICONS.replay : ICONS.play;
       this.playBtn.setAttribute("aria-label", "Play");
       this.syncMediaSession();
       this.persistResume(true);
       this.emitState(true);
-      this.emitEvent("bunkai:pause", { currentTime: this.video.currentTime || 0, duration: this.getDuration() }, true);
+      this.emitEvent("bunkai:pause", { currentTime: this.#video.currentTime || 0, duration: this.getDuration() }, true);
     });
-    this.video.addEventListener("ended", () => {
+    this.#video.addEventListener("ended", () => {
+      this.syncCenterPlayButton();
       this.emitEvent("bunkai:ended", { duration: this.getDuration() }, true);
       if (this.nextSrc && !this.upnextDismissed) {
         this.startUpnext();
       }
       safeRemoveStorage(this.resumeKey());
     });
-    this.video.addEventListener("seeked", () => {
+    this.#video.addEventListener("seeked", () => {
       this.syncMediaSession();
-      this.emitEvent("bunkai:seeked", { currentTime: this.video.currentTime || 0 });
+      this.emitEvent("bunkai:seeked", { currentTime: this.#video.currentTime || 0 });
     });
-    this.video.addEventListener("waiting", () => this.spinner.classList.add("show"));
-    this.video.addEventListener("playing", () => this.spinner.classList.remove("show"));
-    this.video.addEventListener("canplay", () => this.spinner.classList.remove("show"));
-    this.video.addEventListener("timeupdate", () => this.onTimeUpdate());
-    this.video.addEventListener("loadedmetadata", () => {
+    this.#video.addEventListener("waiting", () => this.spinner.classList.add("show"));
+    this.#video.addEventListener("playing", () => this.spinner.classList.remove("show"));
+    this.#video.addEventListener("canplay", () => this.spinner.classList.remove("show"));
+    this.#video.addEventListener("timeupdate", () => this.onTimeUpdate());
+    this.#video.addEventListener("loadedmetadata", () => {
       this.recomputeSubRect();
       this.renderChapterGaps();
       if (this.pendingStartSec > 0) {
@@ -1378,12 +2210,17 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.syncMediaSession();
       this.onTimeUpdate();
     });
-    this.video.addEventListener("resize", () => this.recomputeSubRect());
-    document.addEventListener("fullscreenchange", () => {
-      const isFs = document.fullscreenElement === this;
-      this.fsBtn.innerHTML = isFs ? ICONS.fsExit : ICONS.fsEnter;
-      requestAnimationFrame(() => this.recomputeSubRect());
-    });
+    this.#video.addEventListener("resize", () => this.recomputeSubRect());
+    document.addEventListener("fullscreenchange", this.onFsChangeBound);
+    document.addEventListener("webkitfullscreenchange", this.onFsChangeBound);
+    this.#video.addEventListener("webkitendfullscreen", this.onFsChangeBound);
+    window.addEventListener("popstate", this.onPopStateBound);
+    try {
+      screen.orientation?.addEventListener?.("change", this.onOrientChangeBound);
+    } catch { /* ignore */ }
+    window.addEventListener("orientationchange", this.onOrientChangeBound);
+    window.visualViewport?.addEventListener("resize", this.onOrientChangeBound);
+    window.addEventListener("resize", this.onOrientChangeBound);
 
     // Hotkeys
     this.addEventListener("keydown", (e) => {
@@ -1393,11 +2230,12 @@ export class BunkaiPlayerElement extends HTMLElement {
         e.preventDefault();
         if (!e.repeat && !this.spaceHeld) {
           this.spaceHeld = true;
-          if (!this.video.paused) {
+          if (!this.#video.paused) {
             this.spaceHoldTimer = window.setTimeout(() => {
               this.isHold2x = true;
-              this.prevRateBeforeHold = this.video.playbackRate;
-              this.video.playbackRate = 2;
+              this.prevRateBeforeHold = this.#video.playbackRate;
+              this.#video.playbackRate = 2;
+              this.speedPill.innerHTML = `${ICONS.bolt}<span>2× Speed</span>${ICONS.fastFwd}`;
               this.speedPill.classList.add("show");
             }, 300);
           }
@@ -1407,11 +2245,11 @@ export class BunkaiPlayerElement extends HTMLElement {
         this.togglePlay();
       } else if (e.key === "ArrowLeft" || e.key === "j" || e.key === "J") {
         e.preventDefault();
-        this.seek(this.video.currentTime - 5);
+        this.seek(this.#video.currentTime - 5);
         this.flashRipple(ICONS.back10);
       } else if (e.key === "ArrowRight" || e.key === "l" || e.key === "L") {
         e.preventDefault();
-        this.seek(this.video.currentTime + 5);
+        this.seek(this.#video.currentTime + 5);
         this.flashRipple(ICONS.fwd10);
       } else if (e.key === "m" || e.key === "M") {
         this.volBtn.click();
@@ -1441,8 +2279,15 @@ export class BunkaiPlayerElement extends HTMLElement {
         this.setLoopB();
       } else if (e.key === "\\") {
         this.clearAbLoop();
+      } else if (e.key === "Escape" && this.isEpDrawerOpen()) {
+        e.preventDefault();
+        this.closeEpDrawer();
       } else if (e.key === "Escape" && this.menu) {
         this.setMenu(null);
+      } else if (e.key === "Escape" && this.pseudoFs) {
+        void this.exitFullscreen();
+      } else if (e.key === "Escape" && this.theaterOn) {
+        this.toggleTheater();
       }
     });
     this.addEventListener("keyup", (e) => {
@@ -1462,30 +2307,245 @@ export class BunkaiPlayerElement extends HTMLElement {
     });
   }
 
+  private isHoldActive(): boolean {
+    return this.isHold2x || this.isHoldRewind;
+  }
+
+  private isTouchEvent(e?: Event): boolean {
+    const pt = (e as PointerEvent | undefined)?.pointerType;
+    if (pt === "touch" || pt === "pen") return true;
+    if (pt === "mouse") return false;
+    return this.lastPointerType !== "mouse";
+  }
+
+  private armSuppressClick() {
+    this.suppressNextClick = true;
+    if (this.suppressClickTimer !== null) window.clearTimeout(this.suppressClickTimer);
+    this.suppressClickTimer = window.setTimeout(() => {
+      this.suppressClickTimer = null;
+      this.suppressNextClick = false;
+    }, 400);
+  }
+
+  private armSeekStreakReset() {
+    if (this.seekStreakTimer !== null) window.clearTimeout(this.seekStreakTimer);
+    this.seekStreakTimer = window.setTimeout(() => {
+      this.seekStreakTimer = null;
+      this.seekStreakCount = 0;
+      this.seekStreakDir = 0;
+    }, 550);
+  }
+
+  private clearTapTimers() {
+    if (this.singleTapTimer !== null) {
+      window.clearTimeout(this.singleTapTimer);
+      this.singleTapTimer = null;
+    }
+    if (this.mouseClickTimer !== null) {
+      window.clearTimeout(this.mouseClickTimer);
+      this.mouseClickTimer = null;
+    }
+    if (this.suppressClickTimer !== null) {
+      window.clearTimeout(this.suppressClickTimer);
+      this.suppressClickTimer = null;
+    }
+    if (this.seekStreakTimer !== null) {
+      window.clearTimeout(this.seekStreakTimer);
+      this.seekStreakTimer = null;
+    }
+    this.seekStreakCount = 0;
+    this.seekStreakDir = 0;
+    this.suppressNextClick = false;
+  }
+
+  private syncCenterPlayButton() {
+    if (!this.centerPlay) return;
+    const isPaused = this.#video.paused;
+    const isEnded = this.#video.ended;
+    const iconHtml = isPaused ? (isEnded ? ICONS.replay : ICONS.play) : ICONS.pause;
+    if (this.centerPlay.innerHTML !== iconHtml) {
+      this.centerPlay.innerHTML = iconHtml;
+    }
+    this.centerPlay.setAttribute("aria-label", isPaused ? "Play" : "Pause");
+    this.centerPlay.classList.toggle("is-play-icon", isPaused && !isEnded);
+    const shouldShow =
+      !this.menu &&
+      !this.isHoldActive() &&
+      (isPaused || (this.lastPointerType !== "mouse" && this.classList.contains("controls-shown")));
+    this.centerPlay.classList.toggle("hidden", !shouldShow);
+  }
+
+  private toggleTouchControlsOverlay() {
+    if (this.classList.contains("controls-shown") && !this.#video.paused && !this.menu) {
+      this.hideControlsNow();
+    } else {
+      this.pokeControls(3500);
+    }
+  }
+
+  private safePlay(showFailure = false): Promise<void> {
+    if (!this.#video) return Promise.resolve();
+    try {
+      const p = this.#video.play();
+      if (!p || typeof p.then !== "function") return Promise.resolve();
+      const wrapped = p
+        .catch((err: unknown) => {
+          const domErr = err as { name?: string; message?: string } | null;
+          const name = domErr?.name || "";
+          const msg = String(domErr?.message || err || "");
+          if (
+            name === "AbortError" ||
+            /interrupted by a call to pause|interrupted by a new load/i.test(msg)
+          ) {
+            return;
+          }
+          if (name === "NotAllowedError") {
+            this.classList.add("is-paused", "controls-shown");
+            this.syncCenterPlayButton();
+            return;
+          }
+          if (showFailure) {
+            this.showError(String(err));
+          }
+        })
+        .finally(() => {
+          if (this.pendingPlayPromise === wrapped) {
+            this.pendingPlayPromise = null;
+          }
+        });
+      this.pendingPlayPromise = wrapped;
+      return wrapped;
+    } catch (err) {
+      const domErr = err as { name?: string; message?: string } | null;
+      const name = domErr?.name || "";
+      if (name !== "AbortError" && name !== "NotAllowedError" && showFailure) {
+        this.showError(String(err));
+      }
+      return Promise.resolve();
+    }
+  }
+
+  private safePause() {
+    if (!this.#video) return;
+    try {
+      this.#video.pause();
+    } catch {
+      // ignore pause errors
+    }
+  }
+
+  private startHoldRewind() {
+    this.isHoldRewind = true;
+    this.suppressNextClick = true;
+    this.wasPlayingBeforeHold = !this.#video.paused;
+    this.holdRewindTargetTime = this.#video.currentTime || 0;
+    this.holdRewindLastTs = performance.now();
+    this.holdRewindLastSeekTs = 0;
+    this.centerPlay.classList.add("hidden");
+    this.safePause();
+    this.speedPill.innerHTML = `${ICONS.rewind}<span>2× Rewind</span>`;
+    this.speedPill.classList.add("show");
+
+    const step = (now: number) => {
+      if (!this.isHoldRewind) {
+        this.holdRewindRaf = null;
+        return;
+      }
+      const dt = Math.min(0.12, Math.max(0, (now - this.holdRewindLastTs) / 1000));
+      this.holdRewindLastTs = now;
+      this.holdRewindTargetTime = Math.max(0, this.holdRewindTargetTime - dt * 2.0);
+      const dur = this.getDuration();
+      const pct = dur > 0 ? Math.min(100, (this.holdRewindTargetTime / dur) * 100) : 0;
+      this.scrubInput.max = String(dur || 100);
+      this.scrubInput.value = String(this.holdRewindTargetTime);
+      this.scrubFill.style.width = `${pct}%`;
+      this.scrubThumb.style.left = `${pct}%`;
+      this.timeEl.innerHTML = `${fmtTime(this.holdRewindTargetTime)} <span>/ ${fmtTime(dur)}</span>`;
+      if ((!this.#video.seeking && now - this.holdRewindLastSeekTs >= 75) || now - this.holdRewindLastSeekTs >= 180) {
+        this.holdRewindLastSeekTs = now;
+        try {
+          this.#video.currentTime = this.holdRewindTargetTime;
+        } catch {
+          // ignore transient seek errors
+        }
+        this.renderSubtitles();
+      }
+      this.holdRewindRaf = requestAnimationFrame(step);
+    };
+    this.holdRewindRaf = requestAnimationFrame(step);
+  }
+
   private clearHold() {
     if (this.holdTimer !== null) {
       window.clearTimeout(this.holdTimer);
       this.holdTimer = null;
     }
+    if (this.holdRewindRaf !== null) {
+      cancelAnimationFrame(this.holdRewindRaf);
+      this.holdRewindRaf = null;
+    }
     if (this.isHold2x) {
       this.isHold2x = false;
-      this.video.playbackRate = this.prevRateBeforeHold;
+      this.lastHoldEndTime = performance.now();
+      this.#video.playbackRate = this.prevRateBeforeHold;
       this.speedPill.classList.remove("show");
+      this.syncCenterPlayButton();
+    }
+    if (this.isHoldRewind) {
+      const resume = this.wasPlayingBeforeHold;
+      const target = this.holdRewindTargetTime;
+      this.isHoldRewind = false;
+      this.lastHoldEndTime = performance.now();
+      this.speedPill.classList.remove("show");
+      this.seek(target);
+      if (resume) {
+        void this.safePlay(false);
+      } else {
+        this.classList.add("is-paused", "controls-shown");
+        this.syncCenterPlayButton();
+      }
     }
   }
 
-  private handleZoneDoubleTap(clientX: number) {
-    const rect = this.getBoundingClientRect();
-    const frac = (clientX - rect.left) / Math.max(1, rect.width);
-    if (frac < 0.3) {
-      this.seek(this.video.currentTime - 10);
+  private getLocalHorizontalFrac(
+    el: HTMLElement,
+    clientX: number,
+    clientY: number
+  ): { frac: number; width: number } {
+    const rect = el.getBoundingClientRect();
+    if (this.forcedLandscape) {
+      const width = Math.max(1, rect.height);
+      const frac = Math.max(0, Math.min(1, (clientY - rect.top) / width));
+      return { frac, width };
+    }
+    const width = Math.max(1, rect.width);
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / width));
+    return { frac, width };
+  }
+
+  private handleZoneDoubleTap(clientX: number, clientY = 0, fromTouch = false) {
+    const { frac } = this.getLocalHorizontalFrac(this, clientX, clientY);
+    if (frac < 0.38) {
+      this.seek(this.#video.currentTime - 10);
       this.flashRipple(ICONS.back10);
       this.showToast("−10s", undefined, 1100);
-    } else if (frac > 0.7) {
-      this.seek(this.video.currentTime + 10);
+      if (fromTouch) {
+        this.seekStreakDir = -1;
+        this.seekStreakCount = 1;
+        this.armSeekStreakReset();
+      }
+    } else if (frac > 0.62) {
+      this.seek(this.#video.currentTime + 10);
       this.flashRipple(ICONS.fwd10);
       this.showToast("+10s", undefined, 1100);
+      if (fromTouch) {
+        this.seekStreakDir = 1;
+        this.seekStreakCount = 1;
+        this.armSeekStreakReset();
+      }
     } else {
+      this.seekStreakCount = 0;
+      this.seekStreakDir = 0;
       this.toggleFullscreen();
     }
   }
@@ -1499,11 +2559,15 @@ export class BunkaiPlayerElement extends HTMLElement {
     const now = performance.now();
     if (!force && now - this.lastResumeSave < 2500) return;
     this.lastResumeSave = now;
-    const t = this.video.currentTime || 0;
+    const t = this.#video.currentTime || 0;
     const dur = this.getDuration();
     if (dur > 10 && t > 5 && t < dur - 8) {
       const aLang = this.audioTracks[this.activeAudioIdx]?.lang || "";
-      const sLang = this.activeSubIdx >= 0 ? this.subTracks[this.activeSubIdx]?.lang || "" : "";
+      const sLang = this.activeSubMode === "off"
+        ? "off"
+        : this.activeSubIdx >= 0
+        ? this.subTracks[this.activeSubIdx]?.lang || ""
+        : "off";
       safeSetStorage(
         this.resumeKey(),
         JSON.stringify({ time: t, duration: dur, audioLang: aLang, subLang: sLang, updatedAt: Date.now() })
@@ -1516,7 +2580,7 @@ export class BunkaiPlayerElement extends HTMLElement {
     try {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new Ctx();
-      const src = ctx.createMediaElementSource(this.video);
+      const src = ctx.createMediaElementSource(this.#video);
       const filter = ctx.createBiquadFilter();
       filter.type = "peaking";
       filter.frequency.value = 1800;
@@ -1641,6 +2705,10 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   public async load(src: string, metadataUrl?: string): Promise<void> {
+    this.clearTapTimers();
+    this.clearHold();
+    this.#scrubSensitiveAttrs();
+    const prevSrcClean = this.currentSrc.split("?")[0];
     this.currentSrc = src;
     this.errBox.classList.remove("show");
     this.spinner.classList.add("show");
@@ -1659,11 +2727,52 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.detectedAes128 = false;
     this.detectedStealth = /\.bin(\?|$)/i.test(src);
     this.detectedStealthV2 = false;
+    this.pendingResumeAudioLang = "";
+    this.pendingResumeSubLang = "";
+    this.resumeAudioApplied = false;
     this.milestonesFired.clear();
     this.upnextDismissed = false;
     this.stopUpnext();
     this.clearAbLoop();
     this.setMenu(null);
+
+    const vaultPre = getVault(this);
+    if (this.pendingNextPrefix) {
+      vaultPre.streamPrefix = this.pendingNextPrefix;
+      this.pendingNextPrefix = "";
+    } else if (prevSrcClean && src.split("?")[0] !== prevSrcClean) {
+      const inferred = inferPrefixFromSrc(src);
+      if (inferred && inferred !== vaultPre.streamPrefix) {
+        vaultPre.streamPrefix = inferred;
+      }
+    } else if (!vaultPre.streamPrefix) {
+      const inferred = inferPrefixFromSrc(src);
+      if (inferred) vaultPre.streamPrefix = inferred;
+    }
+
+    if (this.detectedStealth && vaultPre.sessionEndpoint && vaultPre.streamPrefix) {
+      const needSess =
+        vaultPre.negotiatedPrefix !== vaultPre.streamPrefix ||
+        !vaultPre.gatewayToken ||
+        Date.now() >= vaultPre.sessionExpiresAt - 10_000 ||
+        vaultPre.keyFetchCount >= 4;
+      if (needSess) {
+        try {
+          await this.#negotiateSecureSession(
+            vaultPre.sessionEndpoint,
+            vaultPre.streamPrefix,
+            vaultPre.pageTicket
+          );
+        } catch (err) {
+          this.showError(`Secure session failed: ${String(err)}`);
+          return;
+        }
+      }
+    }
+    this.syncNextFromCatalog(src);
+    if (this.isEpDrawerOpen()) {
+      this.renderEpisodeDrawer();
+    }
 
     const explicitStart = Number(this.getAttribute("start") || "0") || 0;
     this.pendingStartSec = explicitStart;
@@ -1671,7 +2780,14 @@ export class BunkaiPlayerElement extends HTMLElement {
       const raw = safeGetStorage(this.resumeKey());
       if (raw) {
         try {
-          const saved = JSON.parse(raw) as { time?: number; duration?: number };
+          const saved = JSON.parse(raw) as {
+            time?: number;
+            duration?: number;
+            audioLang?: string;
+            subLang?: string;
+          };
+          if (saved.audioLang) this.pendingResumeAudioLang = saved.audioLang;
+          if (saved.subLang) this.pendingResumeSubLang = saved.subLang;
           if (saved.time && saved.duration && saved.time > 5 && saved.time < saved.duration - 8) {
             this.pendingStartSec = saved.time;
             this.showToast(
@@ -1693,7 +2809,7 @@ export class BunkaiPlayerElement extends HTMLElement {
     }
 
     if (this.getAttribute("muted") !== null && this.getAttribute("muted") !== "false") {
-      this.video.muted = true;
+      this.#video.muted = true;
       this.updateVolumeIcon();
     }
 
@@ -1707,7 +2823,7 @@ export class BunkaiPlayerElement extends HTMLElement {
         if (meta.stealth_mode) this.detectedStealth = true;
         if (meta.dynamic_stealth_v2) this.detectedStealthV2 = true;
         if (meta.poster && !this.getAttribute("poster")) {
-          this.video.poster = this.applyAuthToUrl(resolveRel(src, meta.poster));
+          this.#video.poster = this.applyAuthToUrl(resolveRel(src, meta.poster));
         }
         this.renderLogoOverlay();
         if (meta.forensic_watermark && !this.getAttribute("watermark")) {
@@ -1746,26 +2862,43 @@ export class BunkaiPlayerElement extends HTMLElement {
             }
           })
         ).then(() => {
-          const defIdx = meta.subtitle_tracks.findIndex((s) => s.is_default);
-          const pick = defIdx >= 0 ? defIdx : meta.subtitle_tracks.length > 0 ? 0 : -1;
-          if (pick >= 0 && this.activeSubMode === "off") {
-            const st = meta.subtitle_tracks[pick];
-            this.selectSubtitle(pick, this.pgsDocs[st.id] ? "pgs" : this.assDocs[st.id] ? "ass" : "vtt");
+          if (this.pendingResumeSubLang === "off") {
+            this.selectSubtitle(-1, "off");
+          } else {
+            const resumeIdx = this.pendingResumeSubLang
+              ? meta.subtitle_tracks.findIndex(
+                  (s) => s.language.toLowerCase() === this.pendingResumeSubLang.toLowerCase()
+                )
+              : -1;
+            const defIdx = meta.subtitle_tracks.findIndex((s) => s.is_default);
+            const pick =
+              resumeIdx >= 0
+                ? resumeIdx
+                : defIdx >= 0
+                ? defIdx
+                : meta.subtitle_tracks.length > 0
+                ? 0
+                : -1;
+            if (pick >= 0 && this.activeSubMode === "off") {
+              const st = meta.subtitle_tracks[pick];
+              this.selectSubtitle(pick, this.pgsDocs[st.id] ? "pgs" : this.assDocs[st.id] ? "ass" : "vtt");
+            }
           }
+          this.pendingResumeSubLang = "";
           this.startRafIfNeeded();
           if (this.menu === "subs" || this.menu === "subs-dual") this.renderMenu();
         });
       }
     } catch { /* metadata optional */ }
 
-    if (this.hls) {
-      this.hls.destroy();
-      this.hls = null;
+    if (this.#hls) {
+      this.#hls.destroy();
+      this.#hls = null;
     }
 
     if (!Hls.isSupported()) {
-      if (this.video.canPlayType("application/vnd.apple.mpegurl")) {
-        this.video.src = this.applyAuthToUrl(src);
+      if (this.#video.canPlayType("application/vnd.apple.mpegurl")) {
+        this.#video.src = this.applyAuthToUrl(src);
         this.spinner.classList.remove("show");
       } else {
         this.showError("This browser does not support HLS playback.");
@@ -1774,31 +2907,58 @@ export class BunkaiPlayerElement extends HTMLElement {
     }
 
     const withCreds = this.getAttribute("with-credentials") === "true" || this.getAttribute("with-credentials") === "1";
-    const authHeader = this.getAttribute("auth-header")?.trim();
+    this.#scrubSensitiveAttrs();
+    const vault = getVault(this);
+    const authHeader = vault.authHeader;
     const isStealthReq = this.detectedStealth || /\.bin(\?|$)/i.test(src);
-    if (isStealthReq && !this.hasAttribute("allow-mse-hooks") && isMseTampered()) {
+    if (isStealthReq && isMseTampered()) {
       this.showError("Playback protected: Disable video recorder / downloader browser extensions.");
       return;
     }
 
-    const stealthLoader = createBunkaiHlsLoader(Hls, () => ({
-      keyGateway: this.getAttribute("key-gateway")?.trim() || "",
-      streamPrefix: this.getAttribute("stream-prefix")?.trim() || "",
-      authToken: this.getAttribute("auth-token")?.trim() || "",
-      gatewayToken:
-        this.getAttribute("gateway-token")?.trim() ||
-        this.getAttribute("auth-token")?.trim() ||
-        "",
-      epKey: this.getAttribute("ep-key")?.trim() || "",
-      applyAuthToUrl: (u) => this.applyAuthToUrl(u),
-      onStealthDetected: (version) => {
-        if (!this.detectedStealth || (version === 2 && !this.detectedStealthV2)) {
-          this.detectedStealth = true;
-          if (version === 2) this.detectedStealthV2 = true;
-          this.updateStatsHud();
-        }
-      },
-    }));
+    const stealthLoader = createBunkaiHlsLoader(Hls, () => {
+      const v = getVault(this);
+      return {
+        keyGateway: v.keyGateway || "",
+        streamPrefix: v.streamPrefix || "",
+        authToken: v.authToken || "",
+        gatewayToken: v.gatewayToken || v.authToken || "",
+        epKey: v.epKey || "",
+        ecdhPrivateKey: v.ecdhPrivateKey,
+        clientPubB64: v.clientPubB64,
+        applyAuthToUrl: (u) => this.applyAuthToUrl(u),
+        onStealthDetected: (version) => {
+          if (!this.detectedStealth || (version === 2 && !this.detectedStealthV2)) {
+            this.detectedStealth = true;
+            if (version === 2) this.detectedStealthV2 = true;
+            this.updateStatsHud();
+          }
+        },
+        needsKeySessionRefresh: () => {
+          const lv = getVault(this);
+          return (
+            Boolean(lv.sessionEndpoint && lv.streamPrefix) &&
+            (Date.now() >= lv.sessionExpiresAt - 10_000 || lv.keyFetchCount >= 4)
+          );
+        },
+        refreshKeySession:
+          v.sessionEndpoint && v.streamPrefix
+            ? async () => {
+                const lv = getVault(this);
+                if (!lv.sessionEndpoint || !lv.streamPrefix) return;
+                await this.#negotiateSecureSession(
+                  lv.sessionEndpoint,
+                  lv.streamPrefix,
+                  lv.pageTicket
+                );
+              }
+            : undefined,
+        onKeyFetched: () => {
+          const lv = getVault(this);
+          lv.keyFetchCount += 1;
+        },
+      };
+    });
 
     const hls = new Hls({
       enableWorker: true,
@@ -1808,17 +2968,17 @@ export class BunkaiPlayerElement extends HTMLElement {
       backBufferLength: 60,
       loader: stealthLoader,
       xhrSetup: (xhr, url) => {
-        const isGatewayKey = url.includes("/api/key");
-        if (withCreds || isGatewayKey) xhr.withCredentials = false;
-        if (withCreds && !isGatewayKey) xhr.withCredentials = true;
+        const gwBase = (getVault(this).keyGateway || "").split("?")[0];
+        const isGatewayKey = gwBase ? url.startsWith(gwBase) : url.includes("/api/key");
+        xhr.withCredentials = Boolean(withCreds && !isGatewayKey);
         if (authHeader && !isGatewayKey) {
           xhr.setRequestHeader("Authorization", authHeader);
         }
       },
     });
-    this.hls = hls;
+    this.#hls = hls;
     hls.loadSource(src);
-    hls.attachMedia(this.video);
+    hls.attachMedia(this.#video);
 
     hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
       this.spinner.classList.remove("show");
@@ -1833,7 +2993,18 @@ export class BunkaiPlayerElement extends HTMLElement {
         lang: a.lang || "und",
       }));
       const defA = rawA.findIndex((a) => Boolean((a as { default?: boolean }).default));
-      this.activeAudioIdx = Math.max(0, hls.audioTrack >= 0 ? hls.audioTrack : defA >= 0 ? defA : 0);
+      const resumeA = this.pendingResumeAudioLang
+        ? this.audioTracks.findIndex(
+            (a) => a.lang.toLowerCase() === this.pendingResumeAudioLang.toLowerCase()
+          )
+        : -1;
+      if (resumeA >= 0) {
+        this.activeAudioIdx = resumeA;
+        hls.audioTrack = resumeA;
+        this.resumeAudioApplied = true;
+      } else {
+        this.activeAudioIdx = Math.max(0, hls.audioTrack >= 0 ? hls.audioTrack : defA >= 0 ? defA : 0);
+      }
       this.syncTrackButtons();
 
       const rawS = data.subtitleTracks?.length
@@ -1856,7 +3027,7 @@ export class BunkaiPlayerElement extends HTMLElement {
       this.syncTrackButtons();
 
       if (this.hasAttribute("autoplay") && this.getAttribute("autoplay") !== "false") {
-        void this.video.play().catch(() => {});
+        void this.safePlay(false);
       }
     });
 
@@ -1873,7 +3044,18 @@ export class BunkaiPlayerElement extends HTMLElement {
         name: a.name || `Audio ${idx + 1}`,
         lang: a.lang || "und",
       }));
-      if (hls.audioTrack >= 0) this.activeAudioIdx = hls.audioTrack;
+      if (this.pendingResumeAudioLang && !this.resumeAudioApplied) {
+        const resumeA = this.audioTracks.findIndex(
+          (a) => a.lang.toLowerCase() === this.pendingResumeAudioLang.toLowerCase()
+        );
+        if (resumeA >= 0) {
+          this.resumeAudioApplied = true;
+          this.activeAudioIdx = resumeA;
+          hls.audioTrack = resumeA;
+        }
+      } else if (hls.audioTrack >= 0) {
+        this.activeAudioIdx = hls.audioTrack;
+      }
       this.syncTrackButtons();
     });
 
@@ -1917,38 +3099,55 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   public play() {
-    return this.video.play();
+    if (this.castActive && this.castIsCustom) {
+      this.sendCastCommand({ type: "PLAY" });
+      return Promise.resolve();
+    }
+    return this.safePlay(false);
   }
 
   public pause() {
-    this.video.pause();
+    if (this.castActive && this.castIsCustom) {
+      this.sendCastCommand({ type: "PAUSE" });
+      return;
+    }
+    this.safePause();
   }
 
   public togglePlay() {
-    if (this.video.paused) {
-      void this.video.play().catch((e) => this.showError(String(e)));
+    if (this.castActive && this.castIsCustom) {
+      this.sendCastCommand({ type: this.castRemoteState.paused ? "PLAY" : "PAUSE" });
+      return;
+    }
+    if (this.#video.paused) {
+      void this.safePlay(true);
       if (this.hasStarted) this.flashRipple(ICONS.play);
     } else {
-      this.video.pause();
+      this.safePause();
       this.flashRipple(ICONS.pause);
     }
   }
 
   public seek(sec: number) {
     const maxDur = this.getDuration() || 999999;
-    this.video.currentTime = Math.max(0, Math.min(maxDur, sec));
+    const clamped = Math.max(0, Math.min(maxDur, sec));
+    if (this.castActive && this.castIsCustom) {
+      this.sendCastCommand({ type: "SEEK", time: clamped });
+      return;
+    }
+    this.#video.currentTime = clamped;
     this.onTimeUpdate();
   }
 
   public stepFrame(dir: -1 | 1) {
-    this.video.pause();
+    this.safePause();
     const fps = this.meta?.fps && this.meta.fps > 1 ? this.meta.fps : 23.976;
-    this.seek(this.video.currentTime + dir / fps);
-    this.showToast(`Frame ${dir > 0 ? "+1" : "−1"} (${fmtTime(this.video.currentTime)})`, undefined, 900);
+    this.seek(this.#video.currentTime + dir / fps);
+    this.showToast(`Frame ${dir > 0 ? "+1" : "−1"} (${fmtTime(this.#video.currentTime)})`, undefined, 900);
   }
 
   public setLoopA() {
-    this.loopA = this.video.currentTime;
+    this.loopA = this.#video.currentTime;
     if (this.loopB !== null && this.loopB <= this.loopA) this.loopB = null;
     this.updateAbVisuals();
     this.showToast(`Loop A set: ${fmtTime(this.loopA)}`, undefined, 1600);
@@ -1956,7 +3155,7 @@ export class BunkaiPlayerElement extends HTMLElement {
 
   public setLoopB() {
     if (this.loopA === null) this.loopA = 0;
-    const t = this.video.currentTime;
+    const t = this.#video.currentTime;
     if (t > this.loopA + 0.3) {
       this.loopB = t;
       this.updateAbVisuals();
@@ -1991,11 +3190,11 @@ export class BunkaiPlayerElement extends HTMLElement {
 
   public setAspectMode(mode: AspectMode) {
     this.aspectMode = mode;
-    this.video.classList.remove("aspect-fill", "aspect-16-9", "aspect-21-9", "aspect-4-3");
-    if (mode === "fill") this.video.classList.add("aspect-fill");
-    else if (mode === "16:9") this.video.classList.add("aspect-16-9");
-    else if (mode === "21:9") this.video.classList.add("aspect-21-9");
-    else if (mode === "4:3") this.video.classList.add("aspect-4-3");
+    this.#video.classList.remove("aspect-fill", "aspect-16-9", "aspect-21-9", "aspect-4-3");
+    if (mode === "fill") this.#video.classList.add("aspect-fill");
+    else if (mode === "16:9") this.#video.classList.add("aspect-16-9");
+    else if (mode === "21:9") this.#video.classList.add("aspect-21-9");
+    else if (mode === "4:3") this.#video.classList.add("aspect-4-3");
     this.recomputeSubRect();
     this.showToast(`Aspect: ${mode.toUpperCase()}`, undefined, 1200);
   }
@@ -2009,31 +3208,107 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.theaterOn = !this.theaterOn;
     this.theaterBtn.innerHTML = this.theaterOn ? ICONS.theaterExit : ICONS.theater;
     this.theaterBtn.classList.toggle("is-on", this.theaterOn);
-    this.emitEvent("bunkai:theater", { enabled: this.theaterOn });
+    this.classList.toggle("is-theater", this.theaterOn);
+    const notCancelled = this.dispatchEvent(
+      new CustomEvent("bunkai:theater", {
+        detail: { enabled: this.theaterOn },
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      })
+    );
+    const eventOnly = this.getAttribute("theater-mode") === "event-only";
+    this.classList.toggle("is-standalone-theater", this.theaterOn && notCancelled && !eventOnly);
+    this.recomputeSubRect();
   }
 
   public async triggerCast() {
-    const v = this.video as HTMLVideoElement & {
+    const v = this.#video as HTMLVideoElement & {
       remote?: { prompt?: () => Promise<void> };
       webkitShowPlaybackTargetPicker?: () => void;
     };
+    const win = window as any;
+    if (v.webkitShowPlaybackTargetPicker && !win.chrome?.cast) {
+      try {
+        v.webkitShowPlaybackTargetPicker();
+        return;
+      } catch { /* fall through */ }
+    }
+
+    const appId = (this.getAttribute("cast-app-id") || "").trim() || DEFAULT_CAST_APP_ID;
+    const isCustomReceiver = appId.toUpperCase() !== DEFAULT_CAST_APP_ID;
+    if (this.detectedStealth && !isCustomReceiver) {
+      this.showToast("Stealth v2 stream requires Bunkai Custom Cast Receiver (set cast-app-id)", undefined, 4500);
+      return;
+    }
+
     try {
-      if (v.webkitShowPlaybackTargetPicker) v.webkitShowPlaybackTargetPicker();
-      else if (v.remote?.prompt) await v.remote.prompt();
+      const ctx = await this.ensureCastSenderSdk(appId);
+      await ctx.requestSession();
+      const session = ctx.getCurrentSession?.();
+      if (!session) return;
+      this.attachCastSession(session);
+      this.castIsCustom = isCustomReceiver;
+      const startTime = this.#video.currentTime || 0;
+      this.safePause();
+
+      if (isCustomReceiver) {
+        const vault = getVault(this);
+        this.sendCastCommand({
+          type: "LOAD",
+          src: this.currentSrc,
+          metadataUrl: this.getAttribute("metadata") || "",
+          isStealth: this.detectedStealth,
+          prefix: vault.streamPrefix,
+          sessionEndpoint: vault.sessionEndpoint,
+          pageTicket: (this.getAttribute("cast-ticket") || "").trim() || vault.pageTicket,
+          ticketHeader: vault.ticketHeader || "X-Bunkai-Ticket",
+          keyGateway: vault.keyGateway,
+          authToken: vault.authToken,
+          currentTime: startTime,
+          autoplay: true,
+          audioIdx: this.activeAudioIdx,
+          subMode: this.activeSubMode,
+          subIdx: this.activeSubIdx,
+          dualSubMode: this.dualSubMode,
+          dualSubIdx: this.dualSubIdx,
+          logoOverlay: this.explicitLogoCfg || this.meta?.logo_overlay || null,
+          watermark: this.#wmText,
+          accent: this.getAttribute("accent") || "#06b6d4",
+        });
+      } else {
+        const mediaInfo = new win.chrome.cast.media.MediaInfo(this.currentSrc, "application/x-mpegurl");
+        if (this.meta?.title) {
+          const md = new win.chrome.cast.media.GenericMediaMetadata();
+          md.title = this.meta.title;
+          mediaInfo.metadata = md;
+        }
+        const req = new win.chrome.cast.media.LoadRequest(mediaInfo);
+        req.currentTime = startTime;
+        req.autoplay = true;
+        await session.loadMedia(req);
+      }
+      this.showToast(`Casting to ${session.getCastDevice?.()?.friendlyName || "TV"}`);
     } catch {
+      try {
+        if (v.remote?.prompt) {
+          await v.remote.prompt();
+          return;
+        }
+      } catch { /* ignore */ }
       this.showToast("No cast devices available");
     }
   }
 
   public async captureScreenshot() {
-    if (!this.video.videoWidth || !this.video.videoHeight) return;
+    if (!this.#video.videoWidth || !this.#video.videoHeight) return;
     try {
       const c = document.createElement("canvas");
-      c.width = this.video.videoWidth;
-      c.height = this.video.videoHeight;
+      c.width = this.#video.videoWidth;
+      c.height = this.#video.videoHeight;
       const ctx = c.getContext("2d");
       if (!ctx) return;
-      ctx.drawImage(this.video, 0, 0, c.width, c.height);
+      ctx.drawImage(this.#video, 0, 0, c.width, c.height);
 
       // Optional subtitle composite (simple bottom cue text)
       const activeText = Array.from(this.subStage.querySelectorAll(".bp-sub-cue, .bp-vtt-cue"))
@@ -2057,6 +3332,54 @@ export class BunkaiPlayerElement extends HTMLElement {
         }
       }
 
+      // Composite loaded PGS bitmap subtitles at percentage stage coordinates
+      const pgsImgs = Array.from(this.subStage.querySelectorAll<HTMLImageElement>(".bp-pgs-cue"));
+      for (const img of pgsImgs) {
+        if (!img.complete || !img.naturalWidth) continue;
+        const leftPct = parseFloat(img.style.left || "0") || 0;
+        const topPct = parseFloat(img.style.top || "0") || 0;
+        const widthPct = parseFloat(img.style.width || "0") || 0;
+        const heightPct = parseFloat(img.style.height || "0") || 0;
+        if (widthPct <= 0 || heightPct <= 0) continue;
+        try {
+          ctx.drawImage(
+            img,
+            (leftPct / 100) * c.width,
+            (topPct / 100) * c.height,
+            (widthPct / 100) * c.width,
+            (heightPct / 100) * c.height
+          );
+        } catch { /* ignore tainted PGS image */ }
+      }
+
+      if (this.#wmText) {
+        const wmFs = Math.max(14, Math.round(c.height * 0.022));
+        const wmLeftPct = parseFloat(this.#wmEl?.style.left || "20") || 20;
+        const wmTopPct = parseFloat(this.#wmEl?.style.top || "20") || 20;
+        const wmX = Math.max(16, Math.min(c.width - 16, Math.round((wmLeftPct / 100) * c.width)));
+        const wmY = Math.max(wmFs + 12, Math.min(c.height - 16, Math.round((wmTopPct / 100) * c.height)));
+        const wmOp = Math.max(
+          0.28,
+          Math.min(0.85, Number(this.getAttribute("watermark-opacity") || "0.32") || 0.32)
+        );
+        ctx.save();
+        ctx.globalAlpha = wmOp;
+        ctx.font = `600 ${wmFs}px Consolas, monospace`;
+        const metrics = ctx.measureText(this.#wmText);
+        const padX = Math.round(wmFs * 0.65);
+        const boxH = Math.round(wmFs * 1.75);
+        const boxW = Math.min(c.width - 24, Math.round(metrics.width + padX * 2));
+        const clampedX = Math.max(12, Math.min(c.width - boxW - 12, wmX));
+        const clampedY = Math.max(12, Math.min(c.height - boxH - 12, wmY));
+        ctx.fillStyle = "rgba(0,0,0,0.45)";
+        ctx.fillRect(clampedX, clampedY, boxW, boxH);
+        ctx.fillStyle = "#ffffff";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(this.#wmText, clampedX + padX, clampedY + boxH / 2);
+        ctx.restore();
+      }
+
       const dataUrl = c.toDataURL("image/png");
       this.flashEl.classList.remove("go");
       void this.flashEl.offsetWidth;
@@ -2065,13 +3388,13 @@ export class BunkaiPlayerElement extends HTMLElement {
       const a = document.createElement("a");
       a.href = dataUrl;
       const slug = (this.meta?.title || "bunkai-frame").replace(/[^\w\-]+/g, "_").slice(0, 48);
-      a.download = `${slug}_${fmtTime(this.video.currentTime).replace(/:/g, "-")}.png`;
+      a.download = `${slug}_${fmtTime(this.#video.currentTime).replace(/:/g, "-")}.png`;
       a.click();
       this.showToast(`Captured ${c.width}×${c.height} PNG`);
       this.emitEvent("bunkai:screenshot", {
         width: c.width,
         height: c.height,
-        time: this.video.currentTime,
+        time: this.#video.currentTime,
       });
     } catch {
       this.showToast("Screenshot blocked by CORS policy");
@@ -2079,7 +3402,7 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   private async shareCurrentTimestamp() {
-    const sec = Math.floor(this.video.currentTime || 0);
+    const sec = Math.floor(this.#video.currentTime || 0);
     try {
       const u = new URL(location.href);
       u.searchParams.set("start", String(sec));
@@ -2115,9 +3438,10 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   private triggerNextEpisode() {
-    const next = { src: this.nextSrc, title: this.nextTitle };
+    const next = { src: this.nextSrc, title: this.nextTitle, prefix: this.nextPrefix };
     this.stopUpnext();
     if (!next.src) return;
+    this.pendingNextPrefix = next.prefix || "";
     this.emitEvent("bunkai:next", next, true);
     void this.load(next.src);
   }
@@ -2128,12 +3452,12 @@ export class BunkaiPlayerElement extends HTMLElement {
       navigator.mediaSession.metadata = new MediaMetadata({
         title: this.meta?.title || document.title || "BunkaiHLS Stream",
         artist: "BunkaiHLS",
-        album: this.meta?.chapters?.find((c) => this.video.currentTime >= c.start && this.video.currentTime < c.end)?.title || "",
+        album: this.meta?.chapters?.find((c) => this.#video.currentTime >= c.start && this.#video.currentTime < c.end)?.title || "",
       });
       navigator.mediaSession.setActionHandler("play", () => void this.play());
       navigator.mediaSession.setActionHandler("pause", () => this.pause());
-      navigator.mediaSession.setActionHandler("seekbackward", () => this.seek(this.video.currentTime - 10));
-      navigator.mediaSession.setActionHandler("seekforward", () => this.seek(this.video.currentTime + 10));
+      navigator.mediaSession.setActionHandler("seekbackward", () => this.seek(this.#video.currentTime - 10));
+      navigator.mediaSession.setActionHandler("seekforward", () => this.seek(this.#video.currentTime + 10));
       navigator.mediaSession.setActionHandler("seekto", (d) => {
         if (typeof d.seekTime === "number") this.seek(d.seekTime);
       });
@@ -2144,8 +3468,8 @@ export class BunkaiPlayerElement extends HTMLElement {
       if (dur > 0 && navigator.mediaSession.setPositionState) {
         navigator.mediaSession.setPositionState({
           duration: dur,
-          playbackRate: this.video.playbackRate || 1,
-          position: Math.min(dur, Math.max(0, this.video.currentTime || 0)),
+          playbackRate: this.#video.playbackRate || 1,
+          position: Math.min(dur, Math.max(0, this.#video.currentTime || 0)),
         });
       }
     } catch {
@@ -2154,36 +3478,70 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   private sampleAmbient() {
-    if (!this.ambientEnabled || this.video.paused || !this.video.videoWidth) return;
+    const ambAttr = (this.getAttribute("ambient") || "").trim().toLowerCase();
+    if (!this.ambientEnabled || ambAttr === "off" || ambAttr === "false" || document.hidden || this.#video.paused || !this.#video.videoWidth) {
+      if ((ambAttr === "off" || ambAttr === "false" || !this.ambientEnabled) && this.ambientCanvas) {
+        this.ambientCanvas.style.opacity = "0";
+        this.removeAttribute("data-ambient-active");
+      }
+      return;
+    }
     const now = performance.now();
     if (now - this.lastAmbientSample < 240) return;
     this.lastAmbientSample = now;
     try {
-      if (!this.ambientCanvas) {
-        this.ambientCanvas = document.createElement("canvas");
-        this.ambientCanvas.width = 16;
-        this.ambientCanvas.height = 9;
+      if (!this.ambientCanvas) return;
+      if (!this.ambientCtx) {
         this.ambientCtx = this.ambientCanvas.getContext("2d", { willReadFrequently: true });
       }
       if (!this.ambientCtx) return;
-      this.ambientCtx.drawImage(this.video, 0, 0, 16, 9);
-      const d = this.ambientCtx.getImageData(0, 0, 16, 9).data;
+      const w = this.ambientCanvas.width;
+      const h = this.ambientCanvas.height;
+      this.ambientCtx.drawImage(this.#video, 0, 0, w, h);
+      const d = this.ambientCtx.getImageData(0, 0, w, h).data;
       let r1 = 0, g1 = 0, b1 = 0, n1 = 0;
       let r2 = 0, g2 = 0, b2 = 0, n2 = 0;
+      const half = w / 2;
       for (let i = 0; i < d.length; i += 4) {
-        const px = (i / 4) % 16;
-        if (px < 8) { r1 += d[i]; g1 += d[i + 1]; b1 += d[i + 2]; n1++; }
+        const px = (i / 4) % w;
+        if (px < half) { r1 += d[i]; g1 += d[i + 1]; b1 += d[i + 2]; n1++; }
         else { r2 += d[i]; g2 += d[i + 1]; b2 += d[i + 2]; n2++; }
       }
-      const primary = `${Math.round(r1 / n1)},${Math.round(g1 / n1)},${Math.round(b1 / n1)}`;
-      const secondary = `${Math.round(r2 / n2)},${Math.round(g2 / n2)},${Math.round(b2 / n2)}`;
-      this.dispatchEvent(
+      const rawA: [number, number, number] = [r1 / Math.max(1, n1), g1 / Math.max(1, n1), b1 / Math.max(1, n1)];
+      const rawB: [number, number, number] = [r2 / Math.max(1, n2), g2 / Math.max(1, n2), b2 / Math.max(1, n2)];
+      if (!this.ambSmoothA || !this.ambSmoothB) {
+        this.ambSmoothA = rawA;
+        this.ambSmoothB = rawB;
+      } else {
+        this.ambSmoothA = [
+          this.ambSmoothA[0] * 0.65 + rawA[0] * 0.35,
+          this.ambSmoothA[1] * 0.65 + rawA[1] * 0.35,
+          this.ambSmoothA[2] * 0.65 + rawA[2] * 0.35,
+        ];
+        this.ambSmoothB = [
+          this.ambSmoothB[0] * 0.65 + rawB[0] * 0.35,
+          this.ambSmoothB[1] * 0.65 + rawB[1] * 0.35,
+          this.ambSmoothB[2] * 0.65 + rawB[2] * 0.35,
+        ];
+      }
+      const primary = `${Math.round(this.ambSmoothA[0])},${Math.round(this.ambSmoothA[1])},${Math.round(this.ambSmoothA[2])}`;
+      const secondary = `${Math.round(this.ambSmoothB[0])},${Math.round(this.ambSmoothB[1])},${Math.round(this.ambSmoothB[2])}`;
+      this.ambientCanvas.style.opacity = "0.42";
+      const notCancelled = this.dispatchEvent(
         new CustomEvent("bunkai:ambient", {
           detail: { enabled: true, primary, secondary },
           bubbles: true,
           composed: true,
+          cancelable: true,
         })
       );
+      if (notCancelled && ambAttr !== "event-only") {
+        this.setAttribute("data-ambient-active", "true");
+        this.style.setProperty("--bp-amb-a", primary);
+        this.style.setProperty("--bp-amb-b", secondary);
+      } else {
+        this.removeAttribute("data-ambient-active");
+      }
     } catch {
       // canvas tainted
     }
@@ -2193,18 +3551,18 @@ export class BunkaiPlayerElement extends HTMLElement {
     const activeAss = this.getActiveAssDoc(this.activeSubIdx);
     const dualAss = this.getActiveAssDoc(this.dualSubIdx);
     const need =
-      !this.video.paused &&
+      !this.#video.paused &&
       (Boolean(activeAss?.hasAnimations) ||
         Boolean(dualAss?.hasAnimations) ||
         (this.loopA !== null && this.loopB !== null));
     if (need && this.rafId === null) {
       const tick = () => {
-        if (this.video.paused) {
+        if (this.#video.paused) {
           this.rafId = null;
           return;
         }
-        if (this.loopA !== null && this.loopB !== null && this.video.currentTime >= this.loopB) {
-          this.video.currentTime = this.loopA;
+        if (this.loopA !== null && this.loopB !== null && this.#video.currentTime >= this.loopB) {
+          this.#video.currentTime = this.loopA;
         }
         this.renderSubtitles();
         this.rafId = requestAnimationFrame(tick);
@@ -2231,13 +3589,16 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.menuPopover.classList.toggle("open", next !== null);
     this.classList.toggle("menu-open", next !== null);
     if (next) {
-      this.centerPlay.classList.add("hidden");
+      if (this.isEpDrawerOpen()) {
+        this.epDrawer.classList.remove("open");
+        this.epBackdrop?.classList.remove("open");
+      }
       this.clearHideTimer();
       this.classList.add("controls-shown");
       this.classList.remove("is-idle");
+      this.syncCenterPlayButton();
       this.renderMenu();
     } else {
-      if (this.video.paused) this.centerPlay.classList.remove("hidden");
       this.pokeControls();
     }
   }
@@ -2249,17 +3610,17 @@ export class BunkaiPlayerElement extends HTMLElement {
   }
 
   private getDuration(): number {
-    return Number.isFinite(this.video.duration) && this.video.duration > 0
-      ? this.video.duration
+    return Number.isFinite(this.#video.duration) && this.#video.duration > 0
+      ? this.#video.duration
       : this.meta?.duration || 0;
   }
 
   private updateVolumeIcon() {
-    if (this.video.muted || this.video.volume === 0) this.volBtn.innerHTML = ICONS.volMute;
-    else if (this.video.volume < 0.5) this.volBtn.innerHTML = ICONS.volLow;
+    if (this.#video.muted || this.#video.volume === 0) this.volBtn.innerHTML = ICONS.volMute;
+    else if (this.#video.volume < 0.5) this.volBtn.innerHTML = ICONS.volLow;
     else this.volBtn.innerHTML = ICONS.volHigh;
     this.volBtn.appendChild(this.volBadge);
-    this.volSlider.value = String(this.video.muted ? 0 : this.video.volume);
+    this.volSlider.value = String(this.#video.muted ? 0 : this.#video.volume);
   }
 
   private flashRipple(iconSvg: string) {
@@ -2269,15 +3630,203 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.ripple.classList.add("pop");
   }
 
+  private isVideoLandscape(): boolean {
+    const vw = this.#video.videoWidth || this.meta?.resolutions?.[0]?.width || 16;
+    const vh = this.#video.videoHeight || this.meta?.resolutions?.[0]?.height || 9;
+    return vw / Math.max(1, vh) >= 1.0;
+  }
+
+  private isNativeFullscreenActive(): boolean {
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    const fsEl = doc.fullscreenElement || doc.webkitFullscreenElement || null;
+    return fsEl === this || Boolean(fsEl && this.contains(fsEl));
+  }
+
+  private isFullscreenActive(): boolean {
+    return this.isNativeFullscreenActive() || this.pseudoFs;
+  }
+
+  private clearOrientTimers() {
+    for (const id of this.orientTimers) window.clearTimeout(id);
+    this.orientTimers = [];
+  }
+
+  private scheduleOrientationSettle() {
+    this.clearOrientTimers();
+    this.syncOrientationAndLayout();
+    requestAnimationFrame(() => this.syncOrientationAndLayout());
+    this.orientTimers.push(window.setTimeout(() => this.syncOrientationAndLayout(), 140));
+    this.orientTimers.push(window.setTimeout(() => this.syncOrientationAndLayout(), 340));
+    this.orientTimers.push(window.setTimeout(() => this.syncOrientationAndLayout(), 600));
+  }
+
+  private cleanupAfterFullscreenExit() {
+    this.pseudoFs = false;
+    this.forcedLandscape = false;
+    this.classList.remove("is-pseudo-fs", "is-forced-landscape");
+    document.documentElement.classList.remove("bunkai-pseudo-fs");
+    document.documentElement.style.overflow = "";
+    this.style.removeProperty("--bp-fs-w");
+    this.style.removeProperty("--bp-fs-h");
+    try {
+      (screen.orientation as unknown as { unlock?: () => void })?.unlock?.();
+    } catch { /* ignore */ }
+    if (this.fsBtn) {
+      this.fsBtn.innerHTML = ICONS.fsEnter;
+    }
+    this.scheduleOrientationSettle();
+  }
+
+  private handleFullscreenChange() {
+    const nativeNow = this.isNativeFullscreenActive();
+    if (nativeNow) {
+      this.wasNativeFs = true;
+      this.scheduleOrientationSettle();
+    } else if (this.wasNativeFs) {
+      this.wasNativeFs = false;
+      this.cleanupAfterFullscreenExit();
+    } else {
+      this.scheduleOrientationSettle();
+    }
+  }
+
+  private handlePopState() {
+    if (this.pseudoFs) {
+      this.pushedFsHistory = false;
+      this.cleanupAfterFullscreenExit();
+      return;
+    }
+    if (this.isNativeFullscreenActive()) {
+      void this.exitFullscreen();
+    }
+  }
+
+  private syncOrientationAndLayout() {
+    const vpW = Math.round(window.visualViewport?.width || window.innerWidth || 1);
+    const vpH = Math.round(window.visualViewport?.height || window.innerHeight || 1);
+    const isVpLandscape = vpW >= vpH;
+    this.dataset.orientation = isVpLandscape ? "landscape" : "portrait";
+
+    const isFs = this.isFullscreenActive();
+    const needCssRotate = isFs && this.isVideoLandscape() && !isVpLandscape;
+    this.forcedLandscape = needCssRotate;
+    this.classList.toggle("is-forced-landscape", needCssRotate);
+    if (needCssRotate) {
+      this.style.setProperty("--bp-fs-w", `${vpH}px`);
+      this.style.setProperty("--bp-fs-h", `${vpW}px`);
+    } else {
+      this.style.removeProperty("--bp-fs-w");
+      this.style.removeProperty("--bp-fs-h");
+    }
+
+    if (this.fsBtn) {
+      this.fsBtn.innerHTML = isFs ? ICONS.fsExit : ICONS.fsEnter;
+    }
+
+    if (
+      !isFs &&
+      this.lastViewportLandscape !== null &&
+      this.lastViewportLandscape !== isVpLandscape &&
+      this.hasStarted &&
+      window.matchMedia?.("(pointer: coarse)")?.matches
+    ) {
+      const r = this.getBoundingClientRect();
+      if (r.top < 0 || r.bottom > vpH) {
+        this.scrollIntoView({ block: "center", behavior: "smooth" });
+      }
+    }
+    this.lastViewportLandscape = isVpLandscape;
+    this.recomputeSubRect();
+  }
+
+  private async enterFullscreen() {
+    const el = this as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    let enteredNative = false;
+    try {
+      if (typeof el.requestFullscreen === "function") {
+        try {
+          await el.requestFullscreen({ navigationUI: "hide" });
+        } catch {
+          await el.requestFullscreen();
+        }
+        enteredNative = this.isNativeFullscreenActive();
+      } else if (typeof el.webkitRequestFullscreen === "function") {
+        await el.webkitRequestFullscreen();
+        enteredNative = this.isNativeFullscreenActive();
+      }
+    } catch {
+      enteredNative = false;
+    }
+
+    if (enteredNative) {
+      this.wasNativeFs = true;
+    } else {
+      this.pseudoFs = true;
+      this.classList.add("is-pseudo-fs");
+      document.documentElement.classList.add("bunkai-pseudo-fs");
+      document.documentElement.style.overflow = "hidden";
+      if (!this.pushedFsHistory) {
+        try {
+          history.pushState({ bunkaiPseudoFs: true }, "", location.href);
+          this.pushedFsHistory = true;
+        } catch {
+          this.pushedFsHistory = false;
+        }
+      }
+    }
+
+    const lockTarget = this.isVideoLandscape() ? "landscape" : "portrait";
+    try {
+      await (screen.orientation as unknown as { lock?: (mode: string) => Promise<void> })?.lock?.(
+        lockTarget
+      );
+    } catch {
+      // Fallback CSS forced-landscape handled in syncOrientationAndLayout()
+    }
+    this.scheduleOrientationSettle();
+  }
+
+  private async exitFullscreen() {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const shouldPopHistory = this.pseudoFs && this.pushedFsHistory;
+    this.pushedFsHistory = false;
+    if (this.isNativeFullscreenActive()) {
+      this.wasNativeFs = false;
+      if (doc.fullscreenElement && typeof doc.exitFullscreen === "function") {
+        try {
+          await doc.exitFullscreen();
+        } catch { /* ignore */ }
+      } else if (doc.webkitFullscreenElement && typeof doc.webkitExitFullscreen === "function") {
+        try {
+          await doc.webkitExitFullscreen();
+        } catch { /* ignore */ }
+      }
+    }
+    this.cleanupAfterFullscreenExit();
+    if (shouldPopHistory) {
+      try {
+        history.back();
+      } catch { /* ignore */ }
+    }
+  }
+
   private toggleFullscreen() {
-    if (document.fullscreenElement === this) void document.exitFullscreen();
-    else void this.requestFullscreen?.().catch(() => {});
+    if (this.isFullscreenActive()) {
+      void this.exitFullscreen();
+    } else {
+      void this.enterFullscreen();
+    }
   }
 
   private async togglePiP() {
     try {
       if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else await this.video.requestPictureInPicture();
+      else await this.#video.requestPictureInPicture();
     } catch { /* ignore */ }
   }
 
@@ -2288,18 +3837,20 @@ export class BunkaiPlayerElement extends HTMLElement {
     }
   }
 
-  private pokeControls() {
+  private pokeControls(timeoutMs = 2500) {
     this.classList.add("controls-shown");
     this.classList.remove("is-idle");
+    this.syncCenterPlayButton();
     this.clearHideTimer();
-    if (!this.video.paused && !this.menu && !this.isScrubbing) {
-      this.hideTimer = window.setTimeout(() => this.hideControlsNow(), 2500);
+    if (!this.#video.paused && !this.menu && !this.isScrubbing) {
+      this.hideTimer = window.setTimeout(() => this.hideControlsNow(), timeoutMs);
     }
   }
 
   private hideControlsNow() {
     this.classList.remove("controls-shown");
-    if (!this.video.paused && !this.menu) this.classList.add("is-idle");
+    this.syncCenterPlayButton();
+    if (!this.#video.paused && !this.menu) this.classList.add("is-idle");
   }
 
   private syncTrackButtons() {
@@ -2321,23 +3872,61 @@ export class BunkaiPlayerElement extends HTMLElement {
     return this.assDocs[item.id] ?? null;
   }
 
+  public setAudioTrack(idx: number) {
+    this.activeAudioIdx = idx;
+    if (this.#hls) this.#hls.audioTrack = idx;
+    this.syncTrackButtons();
+    if (this.castActive && this.castIsCustom) {
+      this.sendCastCommand({ type: "SET_AUDIO", index: idx });
+    }
+  }
+
+  public setSubtitleTrack(idx: number, mode?: "off" | "ass" | "vtt" | "pgs") {
+    const resolvedMode =
+      mode ??
+      (idx < 0
+        ? "off"
+        : this.pgsDocs[this.subTracks[idx]?.id]
+        ? "pgs"
+        : this.assDocs[this.subTracks[idx]?.id]
+        ? "ass"
+        : "vtt");
+    this.selectSubtitle(idx, resolvedMode);
+  }
+
+  public setDualSubtitleTrack(idx: number, mode?: "off" | "ass" | "vtt" | "pgs") {
+    const resolvedMode =
+      mode ??
+      (idx < 0
+        ? "off"
+        : this.pgsDocs[this.subTracks[idx]?.id]
+        ? "pgs"
+        : this.assDocs[this.subTracks[idx]?.id]
+        ? "ass"
+        : "vtt");
+    this.selectDualSubtitle(idx, resolvedMode);
+  }
+
   private selectSubtitle(idx: number, mode: "off" | "ass" | "vtt" | "pgs") {
     this.activeSubIdx = idx;
     this.activeSubMode = idx < 0 ? "off" : mode;
-    if (this.hls) {
+    if (this.#hls) {
       const item = this.subTracks[idx];
       if (this.activeSubMode === "vtt" && item && !item.external && !this.vttDocs[idx]) {
-        this.hls.subtitleTrack = idx;
-        this.hls.subtitleDisplay = true;
+        this.#hls.subtitleTrack = idx;
+        this.#hls.subtitleDisplay = true;
       } else {
-        this.hls.subtitleDisplay = false;
-        this.hls.subtitleTrack = -1;
+        this.#hls.subtitleDisplay = false;
+        this.#hls.subtitleTrack = -1;
       }
     }
     this.syncTrackButtons();
     this.startRafIfNeeded();
     this.renderSubtitles();
     this.updateStatsHud();
+    if (this.castActive && this.castIsCustom) {
+      this.sendCastCommand({ type: "SET_SUBTITLE", target: "primary", index: idx, mode: this.activeSubMode });
+    }
     if (idx >= 0) {
       this.emitEvent("bunkai:track", { kind: "subtitle", index: idx, mode, label: this.subTracks[idx]?.name || "" });
     }
@@ -2349,23 +3938,42 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.syncTrackButtons();
     this.startRafIfNeeded();
     this.renderSubtitles();
+    if (this.castActive && this.castIsCustom) {
+      this.sendCastCommand({ type: "SET_SUBTITLE", target: "dual", index: idx, mode: this.dualSubMode });
+    }
   }
 
   private recomputeSubRect() {
-    const cw = this.clientWidth || 1;
-    const ch = this.clientHeight || 1;
+    const cw = this.root?.clientWidth || this.clientWidth || 1;
+    const ch = this.root?.clientHeight || this.clientHeight || 1;
     let rw = cw;
     let rh = ch;
-    if (this.aspectMode === "fit") {
-      const vw = this.video.videoWidth || this.meta?.resolutions?.[0]?.width || 16;
-      const vh = this.video.videoHeight || this.meta?.resolutions?.[0]?.height || 9;
-      const scale = Math.min(cw / vw, ch / vh);
-      rw = Math.max(80, Math.round(vw * scale));
-      rh = Math.max(60, Math.round(vh * scale));
+    if (this.aspectMode === "16:9" || this.aspectMode === "21:9" || this.aspectMode === "4:3") {
+      const targetR = this.aspectMode === "16:9" ? 16 / 9 : this.aspectMode === "21:9" ? 21 / 9 : 4 / 3;
+      if (cw / ch > targetR) {
+        rh = ch;
+        rw = Math.max(80, Math.round(ch * targetR));
+      } else {
+        rw = cw;
+        rh = Math.max(60, Math.round(cw / targetR));
+      }
+      this.#video.style.width = `${rw}px`;
+      this.#video.style.height = `${rh}px`;
+    } else {
+      this.#video.style.width = "";
+      this.#video.style.height = "";
+      if (this.aspectMode === "fit") {
+        const vw = this.#video.videoWidth || this.meta?.resolutions?.[0]?.width || 16;
+        const vh = this.#video.videoHeight || this.meta?.resolutions?.[0]?.height || 9;
+        const scale = Math.min(cw / vw, ch / vh);
+        rw = Math.max(80, Math.round(vw * scale));
+        rh = Math.max(60, Math.round(vh * scale));
+      }
     }
     this.videoRect = { width: rw, height: rh };
     this.subStage.style.width = `${rw}px`;
     this.subStage.style.height = `${rh}px`;
+    this.updateLogoLayout();
     this.renderSubtitles();
   }
 
@@ -2466,7 +4074,7 @@ export class BunkaiPlayerElement extends HTMLElement {
 
   private renderSubtitles() {
     this.subStage.innerHTML = "";
-    const t = this.video.currentTime - this.subOffset;
+    const t = this.#video.currentTime - this.subOffset;
 
     // 1. Primary subtitle
     if (this.activeSubMode === "pgs" && this.activeSubIdx >= 0) {
@@ -2505,7 +4113,10 @@ export class BunkaiPlayerElement extends HTMLElement {
             node.style.top = `${cue.posYPct}%`;
             xforms.push("translate(-50%, -50%)");
           } else if (cue.alignment >= 7) {
-            node.style.top = `${cue.marginVPct}%`;
+            node.style.top =
+              cue.stackOffsetPx > 0
+                ? `calc(${cue.marginVPct}% + ${Math.round(cue.stackOffsetPx)}px)`
+                : `${cue.marginVPct}%`;
             node.style.left = "5%";
             node.style.right = "5%";
             node.style.textAlign = cue.alignment === 7 ? "left" : cue.alignment === 9 ? "right" : "center";
@@ -2513,11 +4124,16 @@ export class BunkaiPlayerElement extends HTMLElement {
             node.style.top = "50%";
             node.style.left = "5%";
             node.style.right = "5%";
-            xforms.push("translateY(-50%)");
+            xforms.push(
+              cue.stackOffsetPx > 0
+                ? `translateY(calc(-50% + ${Math.round(cue.stackOffsetPx)}px))`
+                : "translateY(-50%)"
+            );
             node.style.textAlign = cue.alignment === 4 ? "left" : cue.alignment === 6 ? "right" : "center";
           } else {
             node.dataset.anchor = "bottom";
-            node.style.bottom = this.subVertPct === 6 ? `${Math.max(cue.marginVPct, 6)}%` : `${this.subVertPct}%`;
+            const baseBot = this.subVertPct === 6 ? Math.max(cue.marginVPct, 6) : this.subVertPct;
+            node.style.bottom = `calc(${baseBot}% + ${Math.round(cue.stackOffsetPx)}px + var(--bp-controls-lift, 0px))`;
             node.style.left = "5%";
             node.style.right = "5%";
             node.style.textAlign = cue.alignment === 1 ? "left" : cue.alignment === 3 ? "right" : "center";
@@ -2526,7 +4142,7 @@ export class BunkaiPlayerElement extends HTMLElement {
           if (Math.abs(cue.scaleX - 1) > 0.02 || Math.abs(cue.scaleY - 1) > 0.02) {
             xforms.push(`scale(${cue.scaleX.toFixed(2)}, ${cue.scaleY.toFixed(2)})`);
           }
-          if (xforms.length > 0 && node.dataset.anchor !== "bottom") {
+          if (xforms.length > 0) {
             node.style.transform = xforms.join(" ");
           }
           for (const spanLine of cue.lines) {
@@ -2566,42 +4182,71 @@ export class BunkaiPlayerElement extends HTMLElement {
       }
     }
 
-    // 2. Secondary dual subtitle (always cleanly anchored at top)
+    // 2. Secondary dual subtitle (PGS bitmap overlay OR ASS/VTT cleanly anchored at top)
     if (this.dualSubMode !== "off" && this.dualSubIdx >= 0 && this.dualSubIdx !== this.activeSubIdx) {
-      let dualTexts: string[] = [];
-      if (this.dualSubMode === "ass") {
-        const doc = this.getActiveAssDoc(this.dualSubIdx);
-        if (doc) {
-          dualTexts = renderActiveAssCues(doc, t, this.videoRect.height, this.subScale)
-            .map((c) => c.textLines.join("\n"))
-            .filter(Boolean);
+      if (this.dualSubMode === "pgs") {
+        const dualTrack = this.subTracks[this.dualSubIdx];
+        const dualPdoc = dualTrack ? this.pgsDocs[dualTrack.id] : undefined;
+        if (dualPdoc && dualPdoc.manifest.cues.length > 0) {
+          const cw = Math.max(1, dualPdoc.manifest.canvas_width);
+          const ch = Math.max(1, dualPdoc.manifest.canvas_height);
+          for (const cue of dualPdoc.manifest.cues) {
+            if (t >= cue.start && t <= cue.end) {
+              const img = document.createElement("img");
+              img.className = "bp-pgs-cue is-dual";
+              img.src = this.applyAuthToUrl(resolveRel(dualPdoc.baseUrl, cue.uri));
+              img.alt = "";
+              if (cue.y / ch > 0.55 && this.activeSubMode !== "off") {
+                img.style.top = `${Math.max(4, Math.min(20, (1 - (cue.y + cue.h) / ch) * 100))}%`;
+                img.style.width = `${(cue.w / cw) * 92}%`;
+                img.style.height = `${(cue.h / ch) * 92}%`;
+                img.style.left = `${((cue.x + cue.w * 0.04) / cw) * 100}%`;
+              } else {
+                img.style.left = `${(cue.x / cw) * 100}%`;
+                img.style.top = `${(cue.y / ch) * 100}%`;
+                img.style.width = `${(cue.w / cw) * 100}%`;
+                img.style.height = `${(cue.h / ch) * 100}%`;
+              }
+              this.subStage.appendChild(img);
+            }
+          }
         }
       } else {
-        const cues = this.vttDocs[this.dualSubIdx];
-        if (cues) {
-          dualTexts = cues.filter((c) => t >= c.start && t <= c.end).map((c) => c.text);
+        let dualTexts: string[] = [];
+        if (this.dualSubMode === "ass") {
+          const doc = this.getActiveAssDoc(this.dualSubIdx);
+          if (doc) {
+            dualTexts = renderActiveAssCues(doc, t, this.videoRect.height, this.subScale)
+              .map((c) => c.textLines.join("\n"))
+              .filter(Boolean);
+          }
+        } else {
+          const cues = this.vttDocs[this.dualSubIdx];
+          if (cues) {
+            dualTexts = cues.filter((c) => t >= c.start && t <= c.end).map((c) => c.text);
+          }
         }
-      }
-      if (dualTexts.length > 0) {
-        const wrap = document.createElement("div");
-        wrap.className = "bp-dual-wrap";
-        for (const txt of dualTexts) {
-          const node = document.createElement("div");
-          node.className = "bp-dual-cue";
-          node.style.fontSize = `${Math.max(11, Math.round(this.videoRect.height * 0.03 * this.subScale))}px`;
-          node.textContent = txt;
-          wrap.appendChild(node);
+        if (dualTexts.length > 0) {
+          const wrap = document.createElement("div");
+          wrap.className = "bp-dual-wrap";
+          for (const txt of dualTexts) {
+            const node = document.createElement("div");
+            node.className = "bp-dual-cue";
+            node.style.fontSize = `${Math.max(11, Math.round(this.videoRect.height * 0.03 * this.subScale))}px`;
+            node.textContent = txt;
+            wrap.appendChild(node);
+          }
+          this.subStage.appendChild(wrap);
         }
-        this.subStage.appendChild(wrap);
       }
     }
   }
 
   private onTimeUpdate() {
-    const t = this.video.currentTime || 0;
+    const t = this.#video.currentTime || 0;
     const dur = this.getDuration();
     if (this.loopA !== null && this.loopB !== null && t >= this.loopB) {
-      this.video.currentTime = this.loopA;
+      this.#video.currentTime = this.loopA;
       return;
     }
 
@@ -2612,8 +4257,8 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.scrubThumb.style.left = `${pct}%`;
     this.timeEl.innerHTML = `${fmtTime(t)} <span>/ ${fmtTime(dur)}</span>`;
 
-    if (this.video.buffered.length > 0 && dur > 0) {
-      const end = this.video.buffered.end(this.video.buffered.length - 1);
+    if (this.#video.buffered.length > 0 && dur > 0) {
+      const end = this.#video.buffered.end(this.#video.buffered.length - 1);
       this.scrubBuf.style.width = `${Math.min(100, (end / dur) * 100)}%`;
     }
 
@@ -2679,10 +4324,10 @@ export class BunkaiPlayerElement extends HTMLElement {
     this.dispatchEvent(
       new CustomEvent("bunkai:state", {
         detail: {
-          currentTime: this.video.currentTime || 0,
+          currentTime: this.#video.currentTime || 0,
           duration: this.getDuration(),
-          paused: this.video.paused,
-          muted: this.video.muted,
+          paused: this.#video.paused,
+          muted: this.#video.muted,
           src: this.currentSrc,
         },
         bubbles: true,
@@ -2694,14 +4339,14 @@ export class BunkaiPlayerElement extends HTMLElement {
   private updateStatsHud() {
     if (!this.showStats) return;
     let buf = 0;
-    const t = this.video.currentTime || 0;
-    for (let i = 0; i < this.video.buffered.length; i++) {
-      if (t >= this.video.buffered.start(i) - 0.5 && t <= this.video.buffered.end(i) + 0.5) {
-        buf = Math.max(0, this.video.buffered.end(i) - t);
+    const t = this.#video.currentTime || 0;
+    for (let i = 0; i < this.#video.buffered.length; i++) {
+      if (t >= this.#video.buffered.start(i) - 0.5 && t <= this.#video.buffered.end(i) + 0.5) {
+        buf = Math.max(0, this.#video.buffered.end(i) - t);
         break;
       }
     }
-    const bw = this.hls?.bandwidthEstimate ? `${(this.hls.bandwidthEstimate / 1e6).toFixed(1)} Mbps` : "—";
+    const bw = this.#hls?.bandwidthEstimate ? `${(this.#hls.bandwidthEstimate / 1e6).toFixed(1)} Mbps` : "—";
     let origin = "—";
     try { origin = new URL(this.currentSrc).host; } catch { /* ignore */ }
     const subLabel =
@@ -2709,10 +4354,10 @@ export class BunkaiPlayerElement extends HTMLElement {
         ? "Off"
         : `${this.activeSubMode.toUpperCase()} #${this.activeSubIdx}${this.dualSubMode !== "off" ? ` + Dual #${this.dualSubIdx}` : ""}`;
     this.statsBody.innerHTML = `
-      <div class="bp-stats-row"><span>Resolution</span><span>${this.video.videoWidth}×${this.video.videoHeight} (${this.activeLevelLabel})</span></div>
+      <div class="bp-stats-row"><span>Resolution</span><span>${this.#video.videoWidth}×${this.#video.videoHeight} (${this.activeLevelLabel})</span></div>
       <div class="bp-stats-row"><span>Codec</span><span>${this.meta?.video_codec?.toUpperCase() || "HLS"} · fMP4</span></div>
       <div class="bp-stats-row"><span>Encryption</span><span>${this.detectedAes128 ? "AES-128" : "None"}</span></div>
-      <div class="bp-stats-row"><span>Protection</span><span>${this.detectedStealth ? (this.detectedStealthV2 ? "Stealth v2 (Vault)" : this.getAttribute("key-gateway") ? "Stealth .bin + KeyGW" : "Stealth .bin + AES") : "Standard HLS"}</span></div>
+      <div class="bp-stats-row"><span>Protection</span><span>${this.detectedStealth ? (getVault(this).ecdhPrivateKey ? "Stealth v3 (ECDH Vault)" : this.detectedStealthV2 ? "Stealth v2 (Vault)" : getVault(this).keyGateway ? "Stealth .bin + KeyGW" : "Stealth .bin + AES") : "Standard HLS"}</span></div>
       <div class="bp-stats-row"><span>Bandwidth</span><span>${bw}</span></div>
       <div class="bp-stats-row"><span>Buffer</span><span>${buf.toFixed(1)} s</span></div>
       <div class="bp-stats-row"><span>Audio / Sub</span><span>#${this.activeAudioIdx} / ${subLabel}</span></div>
@@ -2806,9 +4451,7 @@ export class BunkaiPlayerElement extends HTMLElement {
           const active = a.index === this.activeAudioIdx;
           list.appendChild(
             makeItem(a.name, active, () => {
-              this.activeAudioIdx = a.index;
-              if (this.hls) this.hls.audioTrack = a.index;
-              this.syncTrackButtons();
+              this.setAudioTrack(a.index);
               this.setMenu(null);
             }, `<span class="bp-tag">${a.lang.toUpperCase()}</span>`)
           );
@@ -3019,7 +4662,7 @@ export class BunkaiPlayerElement extends HTMLElement {
       addHead(`Chapters (${chs.length})`);
       const list = document.createElement("div");
       list.className = "bp-pop-list";
-      const t = this.video.currentTime || 0;
+      const t = this.#video.currentTime || 0;
       for (const ch of chs) {
         const active = t >= ch.start && t < ch.end;
         list.appendChild(
@@ -3038,10 +4681,10 @@ export class BunkaiPlayerElement extends HTMLElement {
       const list = document.createElement("div");
       list.className = "bp-pop-list";
       const curQ =
-        !this.hls || this.hls.currentLevel === -1
+        !this.#hls || this.#hls.currentLevel === -1
           ? `Auto (${this.activeLevelLabel})`
           : this.activeLevelLabel;
-      const curSpd = this.video.playbackRate === 1 ? "Normal" : `${this.video.playbackRate}x`;
+      const curSpd = this.#video.playbackRate === 1 ? "Normal" : `${this.#video.playbackRate}x`;
       const dspVal = `${this.gainPct}%${this.nightMode ? " · NM" : ""}`;
       const abVal = this.loopA !== null && this.loopB !== null ? `${fmtTime(this.loopA)}–${fmtTime(this.loopB)}` : "Off";
 
@@ -3065,7 +4708,7 @@ export class BunkaiPlayerElement extends HTMLElement {
         makeItem("Share at Current Time", false, () => {
           void this.shareCurrentTimestamp();
           this.setMenu(null);
-        }, `<span>${fmtTime(this.video.currentTime)}</span>`)
+        }, `<span>${fmtTime(this.#video.currentTime)}</span>`)
       );
       list.appendChild(
         makeItem(
@@ -3184,21 +4827,21 @@ export class BunkaiPlayerElement extends HTMLElement {
       addHead("Quality", "settings");
       const list = document.createElement("div");
       list.className = "bp-pop-list";
-      const cur = this.hls ? this.hls.currentLevel : -1;
+      const cur = this.#hls ? this.#hls.currentLevel : -1;
       list.appendChild(
         makeItem(`Auto (${this.activeLevelLabel})`, cur === -1, () => {
-          if (this.hls) this.hls.currentLevel = -1;
+          if (this.#hls) this.#hls.currentLevel = -1;
           this.setMenu(null);
         })
       );
-      (this.hls?.levels || []).forEach((lv, i) => {
+      (this.#hls?.levels || []).forEach((lv, i) => {
         const tag = lv.height >= 2000 ? `<span class="bp-tag ass">4K</span>` : lv.height >= 1000 ? `<span class="bp-tag">HD</span>` : "";
         list.appendChild(
           makeItem(
             `${lv.height ? lv.height + "p" : "Level " + i}`,
             cur === i,
             () => {
-              if (this.hls) this.hls.currentLevel = i;
+              if (this.#hls) this.#hls.currentLevel = i;
               this.setMenu(null);
             },
             `${tag}<span>${(lv.bitrate / 1e6).toFixed(1)} Mbps</span>`
@@ -3215,8 +4858,8 @@ export class BunkaiPlayerElement extends HTMLElement {
       list.className = "bp-pop-list";
       for (const r of [0.5, 0.75, 1, 1.25, 1.5, 2]) {
         list.appendChild(
-          makeItem(r === 1 ? "Normal" : `${r}x`, this.video.playbackRate === r, () => {
-            this.video.playbackRate = r;
+          makeItem(r === 1 ? "Normal" : `${r}x`, this.#video.playbackRate === r, () => {
+            this.#video.playbackRate = r;
             this.setMenu(null);
           })
         );
@@ -3242,12 +4885,8 @@ export const BunkaiPlayer = {
     if (opts.poster) el.setAttribute("poster", opts.poster);
     if (opts.accent) el.setAttribute("accent", opts.accent);
     if (opts.metadataUrl) el.setAttribute("metadata", opts.metadataUrl);
-    if (opts.authToken) el.setAttribute("auth-token", opts.authToken);
-    if (opts.authHeader) el.setAttribute("auth-header", opts.authHeader);
     if (opts.withCredentials) el.setAttribute("with-credentials", "true");
     if (opts.keyGateway) el.setAttribute("key-gateway", opts.keyGateway);
-    if (opts.gatewayToken) el.setAttribute("gateway-token", opts.gatewayToken);
-    if (opts.epKey) el.setAttribute("ep-key", opts.epKey);
     if (opts.streamPrefix) el.setAttribute("stream-prefix", opts.streamPrefix);
     const logoCfg = opts.logoOverlay;
     const logoSrc = opts.logoSrc || logoCfg?.uri;
@@ -3267,9 +4906,30 @@ export const BunkaiPlayer = {
     if (opts.nextSrc) el.setAttribute("next-src", opts.nextSrc);
     if (opts.nextTitle) el.setAttribute("next-title", opts.nextTitle);
     if (opts.analyticsUrl) el.setAttribute("analytics-url", opts.analyticsUrl);
-    el.setAttribute("src", opts.src);
+    if (opts.ambient) el.setAttribute("ambient", opts.ambient);
+    if (opts.theaterMode) el.setAttribute("theater-mode", opts.theaterMode);
+    if (opts.castAppId) el.setAttribute("cast-app-id", opts.castAppId);
+    if (opts.castTicket) el.setAttribute("cast-ticket", opts.castTicket);
+    if (opts.ticketHeader) el.setAttribute("ticket-header", opts.ticketHeader);
     host.innerHTML = "";
     host.appendChild(el);
+    if (opts.authToken || opts.authHeader || opts.gatewayToken || opts.epKey || opts.sessionEndpoint) {
+      void el.loadSecureStream({
+        src: opts.src,
+        metadataUrl: opts.metadataUrl,
+        prefix: opts.streamPrefix,
+        sessionEndpoint: opts.sessionEndpoint,
+        ticketHeader: opts.ticketHeader,
+        keyGateway: opts.keyGateway,
+        epKey: opts.epKey,
+        gatewayToken: opts.gatewayToken,
+        authToken: opts.authToken,
+        authHeader: opts.authHeader,
+        autoplay: opts.autoplay,
+      });
+    } else {
+      el.setAttribute("src", opts.src);
+    }
     return el;
   },
 };

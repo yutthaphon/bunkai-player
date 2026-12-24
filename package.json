@@ -1,7 +1,7 @@
 {
   "name": "bunkai-player",
-  "version": "1.0.1",
-  "description": "Zero-dependency Web Component HLS fMP4 player with ASS/PGS subtitles, 4-corner dynamic logo overlay, in-player episode drawer, and 5-layer Stealth Anti-IDM protection.",
+  "version": "1.2.0",
+  "description": "Zero-dependency Web Component HLS fMP4 player with ASS/PGS subtitles, ASS animations, built-in ambient glow, standalone theater, Chromecast Custom Cast Receiver & AirPlay, 4-corner dynamic logo overlay, episode drawer, and Stealth v2 Anti-IDM protection.",
   "license": "MIT",
   "author": "Yutthaphon Inchaiya <yutthaphon30667@gmail.com>",
   "repository": {
@@ -26,7 +26,8 @@
       "default": "./dist/bunkai-player.js"
     },
     "./iife": "./dist/bunkai-player.js",
-    "./embed.html": "./dist/embed.html"
+    "./embed.html": "./dist/embed.html",
+    "./cast-receiver.html": "./dist/cast-receiver.html"
   },
   "files": [
     "dist",
@@ -47,7 +48,8 @@
   ],
   "scripts": {
     "build": "bun run scripts/build.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
   },
   "dependencies": {
     "hls.js": "^1.7.5"

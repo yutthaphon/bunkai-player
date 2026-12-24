@@ -60,8 +60,26 @@ writeFileSync(resolve(distDir, "bunkai-player.esm.js"), esmJs, "utf8");
 const embedHtml = readFileSync(resolve(root, "src/embed.html"), "utf8");
 writeFileSync(resolve(distDir, "embed.html"), embedHtml, "utf8");
 
+// 3b. Custom Google Cast CAF Receiver Web App (JS + HTML)
+const receiverBuild = await Bun.build({
+  entrypoints: [resolve(root, "src/cast-receiver.ts")],
+  format: "iife",
+  minify: true,
+  target: "browser",
+  plugins: [cssTextPlugin],
+});
+if (!receiverBuild.success) {
+  for (const log of receiverBuild.logs) console.error(log);
+  process.exit(1);
+}
+const receiverJs = await receiverBuild.outputs[0].text();
+writeFileSync(resolve(distDir, "cast-receiver.js"), receiverJs, "utf8");
+
+const receiverHtml = readFileSync(resolve(root, "src/cast-receiver.html"), "utf8");
+writeFileSync(resolve(distDir, "cast-receiver.html"), receiverHtml, "utf8");
+
 // 4. Complete TypeScript definitions (including JSX <bunkai-player> & Window.BunkaiPlayer)
-const dts = `// Type definitions for bunkai-player 1.0.0
+const dts = `// Type definitions for bunkai-player 1.2.0
 
 export interface BunkaiChapter {
   id: number;
@@ -192,9 +210,34 @@ export interface BunkaiPlayerOptions {
   watermarkOpacity?: number;
   catalogUrl?: string;
   sessionEndpoint?: string;
+  ticketHeader?: string;
   nextSrc?: string;
   nextTitle?: string;
   analyticsUrl?: string;
+  ambient?: "on" | "off" | "event-only";
+  theaterMode?: "auto" | "event-only";
+  castAppId?: string;
+  castTicket?: string;
+}
+
+export interface SecureStreamConfig {
+  src: string;
+  metadataUrl?: string;
+  prefix?: string;
+  sessionEndpoint?: string;
+  pageTicket?: string;
+  ticketHeader?: string;
+  keyGateway?: string;
+  epKey?: string;
+  gatewayToken?: string;
+  authToken?: string;
+  authHeader?: string;
+  autoplay?: boolean;
+}
+
+export interface EphemeralEcdhClient {
+  privateKey: CryptoKey;
+  clientPubB64: string;
 }
 
 export interface StealthLoaderOptions {
@@ -203,13 +246,19 @@ export interface StealthLoaderOptions {
   authToken?: string;
   gatewayToken?: string;
   epKey?: string;
+  ecdhPrivateKey?: CryptoKey | null;
+  clientPubB64?: string;
   applyAuthToUrl?: (url: string) => string;
   onStealthDetected?: (version?: 1 | 2) => void;
+  needsKeySessionRefresh?: () => boolean;
+  refreshKeySession?: () => Promise<void>;
+  onKeyFetched?: () => void;
 }
 
 export declare class BunkaiPlayerElement extends HTMLElement {
   static observedAttributes: string[];
   load(src: string, metadataUrl?: string): Promise<void>;
+  loadSecureStream(cfg: SecureStreamConfig): Promise<void>;
   play(): Promise<void> | undefined;
   pause(): void;
   togglePlay(): void;
@@ -221,8 +270,12 @@ export declare class BunkaiPlayerElement extends HTMLElement {
   setAspectMode(mode: "fit" | "fill" | "16:9" | "21:9" | "4:3"): void;
   toggleTheater(): void;
   triggerCast(): Promise<void>;
+  disconnectCast(): void;
+  setAudioTrack(idx: number): void;
+  setSubtitleTrack(idx: number, mode?: "off" | "ass" | "vtt" | "pgs"): void;
+  setDualSubtitleTrack(idx: number, mode?: "off" | "ass" | "vtt" | "pgs"): void;
   captureScreenshot(): Promise<void>;
-  setNextEpisode(src: string, title: string): void;
+  setNextEpisode(src: string, title: string, prefix?: string): void;
   setAmbientEnabled(enabled: boolean): void;
   setLogoOverlay(cfg: BunkaiLogoOverlay | null): void;
   setWatermark(text: string): void;
@@ -240,6 +293,20 @@ export declare const BunkaiPlayer: {
 
 export declare function installMseHookGuard(): void;
 export declare function isMseTampered(): boolean;
+export declare function createEphemeralEcdhClient(): Promise<EphemeralEcdhClient>;
+export declare function unsealEcdhSessionPayload(
+  privateKey: CryptoKey,
+  serverPubB64: string,
+  ivB64: string,
+  sealedB64: string,
+  prefix: string
+): Promise<{ ep_key?: string }>;
+export declare function isBnkw3Key(buf: ArrayBuffer): boolean;
+export declare function unwrapKeyBnkw3(
+  buf: ArrayBuffer,
+  privateKey: CryptoKey,
+  prefix: string
+): Promise<ArrayBuffer>;
 export declare function createBunkaiHlsLoader(
   HlsClass: any,
   getOpts?: () => StealthLoaderOptions
@@ -284,10 +351,16 @@ declare global {
         "watermark-opacity"?: string | number;
         "catalog-url"?: string;
         "session-endpoint"?: string;
+        "page-ticket"?: string;
+        "ticket-header"?: string;
         "next-src"?: string;
         "next-title"?: string;
         "analytics-url"?: string;
         theater?: string | boolean;
+        ambient?: "on" | "off" | "event-only" | string;
+        "theater-mode"?: "auto" | "event-only" | string;
+        "cast-app-id"?: string;
+        "cast-ticket"?: string;
         [key: string]: any;
       };
     }
@@ -300,6 +373,8 @@ console.log(
   `Built bunkai-player dist:\n` +
     `  dist/bunkai-player.js     : ${(Buffer.byteLength(iifeJs, "utf8") / 1024).toFixed(1)} KB (IIFE, 0 top-level exports)\n` +
     `  dist/bunkai-player.esm.js : ${(Buffer.byteLength(esmJs, "utf8") / 1024).toFixed(1)} KB (ESM)\n` +
+    `  dist/cast-receiver.js     : ${(Buffer.byteLength(receiverJs, "utf8") / 1024).toFixed(1)} KB (Cast CAF Receiver)\n` +
+    `  dist/cast-receiver.html   : ${(Buffer.byteLength(receiverHtml, "utf8") / 1024).toFixed(1)} KB (Cast Receiver HTML)\n` +
     `  dist/bunkai-player.d.ts   : ${(Buffer.byteLength(dts, "utf8") / 1024).toFixed(1)} KB (TypeScript)\n` +
     `  dist/embed.html           : ${(Buffer.byteLength(embedHtml, "utf8") / 1024).toFixed(1)} KB (iframe)`
 );

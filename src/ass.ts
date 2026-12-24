@@ -82,6 +82,7 @@ export interface RenderedAssCue {
   posXPct: number | null;
   posYPct: number | null;
   marginVPct: number;
+  stackOffsetPx: number;
   opacity: number;
   rotateDeg: number;
   scaleX: number;
@@ -120,6 +121,124 @@ function parseAssAlpha(raw: string): number {
   const val = parseInt(clean, 16);
   if (Number.isNaN(val)) return 1;
   return Math.max(0, Math.min(1, 1 - val / 255));
+}
+
+function lerp(a: number, b: number, p: number): number {
+  return a + (b - a) * p;
+}
+
+function parseRgbaTuple(str: string): { r: number; g: number; b: number; a: number } {
+  const m = str.match(/rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)/);
+  if (!m) return { r: 255, g: 255, b: 255, a: 1 };
+  return {
+    r: Number(m[1]),
+    g: Number(m[2]),
+    b: Number(m[3]),
+    a: m[4] !== undefined ? Number(m[4]) : 1,
+  };
+}
+
+function lerpRgbaString(fromRgba: string, toRgba: string, p: number): string {
+  const f = parseRgbaTuple(fromRgba);
+  const t = parseRgbaTuple(toRgba);
+  const r = Math.round(lerp(f.r, t.r, p));
+  const g = Math.round(lerp(f.g, t.g, p));
+  const b = Math.round(lerp(f.b, t.b, p));
+  const a = Math.max(0, Math.min(1, lerp(f.a, t.a, p)));
+  return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+}
+
+/**
+ * Balanced-parenthesis ASS override tag tokenizer so `\t(0,500,\fscx120\c&H0000FF&)`
+ * and nested tags keep their full parameter lists intact.
+ */
+export function splitAssOverrideTags(inner: string): string[] {
+  const tags: string[] = [];
+  let i = 0;
+  const n = inner.length;
+  while (i < n) {
+    const start = inner.indexOf("\\", i);
+    if (start === -1) break;
+    let j = start + 1;
+    let depth = 0;
+    while (j < n) {
+      const ch = inner[j];
+      if (ch === "(") {
+        depth++;
+        j++;
+        continue;
+      }
+      if (ch === ")") {
+        if (depth > 0) depth--;
+        j++;
+        if (depth === 0) break;
+        continue;
+      }
+      if (ch === "\\" && depth === 0) {
+        break;
+      }
+      j++;
+    }
+    const tag = inner.slice(start, j).trim();
+    if (tag.length > 1) tags.push(tag);
+    i = j;
+  }
+  return tags;
+}
+
+function parseTransformTag(
+  tag: string,
+  elapsedMs: number,
+  totalMs: number
+): { p: number; innerTags: string } | null {
+  if (!tag.startsWith("\\t(") || !tag.endsWith(")")) return null;
+  const body = tag.slice(3, -1).trim();
+  if (!body) return null;
+  const parts: string[] = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === "(") depth++;
+    else if (ch === ")" && depth > 0) depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(body.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start).trim());
+
+  let t1 = 0;
+  let t2 = totalMs;
+  let accel = 1;
+  let innerTags = "";
+
+  if (parts.length === 1) {
+    innerTags = parts[0];
+  } else if (parts.length === 2) {
+    accel = Number(parts[0]) || 1;
+    innerTags = parts[1];
+  } else if (parts.length === 3) {
+    t1 = Number(parts[0]) || 0;
+    t2 = Number(parts[1]);
+    if (Number.isNaN(t2)) t2 = totalMs;
+    innerTags = parts[2];
+  } else if (parts.length >= 4) {
+    t1 = Number(parts[0]) || 0;
+    t2 = Number(parts[1]);
+    if (Number.isNaN(t2)) t2 = totalMs;
+    accel = Number(parts[2]) || 1;
+    innerTags = parts.slice(3).join(",");
+  }
+
+  let p: number;
+  if (t2 <= t1) {
+    p = elapsedMs >= t1 ? 1 : 0;
+  } else {
+    const rawP = Math.max(0, Math.min(1, (elapsedMs - t1) / Math.max(1, t2 - t1)));
+    p = accel > 0 && accel !== 1 ? Math.pow(rawP, accel) : rawP;
+  }
+  return { p, innerTags };
 }
 
 function parseAssTime(t: string): number {
@@ -315,7 +434,7 @@ export function renderActiveAssCues(
   if (active.length === 0) return [];
   const scale = containerHeight / doc.playResY;
 
-  return active
+  const rendered = active
     .sort((a, b) => a.layer - b.layer)
     .map((ev, idx) => {
       const baseStyle = doc.styles[ev.styleName] ?? doc.styles.Default;
@@ -362,134 +481,170 @@ export function renderActiveAssCues(
         });
       };
 
-      const applyTagBlock = (block: string) => {
-        const inner = block.slice(1, -1);
-        // Split tags cleanly while preserving (...) parameters
-        const tags = inner.match(/\\[a-zA-Z0-9]+(?:\([^)]*\)|&H[0-9A-Fa-f]+&?|[+-]?\d*(?:\.\d+)?|[^\\]*)/g) ?? [];
-        for (const tag of tags) {
-          if (tag.startsWith("\\an")) {
-            const m = tag.match(/^\\an([1-9])/);
-            if (m) alignment = Number(m[1]);
-          } else if (tag.startsWith("\\move(")) {
-            const m = tag.match(/^\\move\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)(?:\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+))?\s*\)/);
-            if (m) {
-              const x1 = Number(m[1]);
-              const y1 = Number(m[2]);
-              const x2 = Number(m[3]);
-              const y2 = Number(m[4]);
-              const t1 = m[5] !== undefined ? Number(m[5]) : 0;
-              const t2 = m[6] !== undefined && Number(m[6]) > t1 ? Number(m[6]) : totalMs;
-              const p = Math.max(0, Math.min(1, (elapsedMs - t1) / Math.max(1, t2 - t1)));
-              posXPct = ((x1 + (x2 - x1) * p) / doc.playResX) * 100;
-              posYPct = ((y1 + (y2 - y1) * p) / doc.playResY) * 100;
-            }
-          } else if (tag.startsWith("\\pos(")) {
-            const m = tag.match(/^\\pos\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*\)/);
-            if (m) {
-              posXPct = (Number(m[1]) / doc.playResX) * 100;
-              posYPct = (Number(m[2]) / doc.playResY) * 100;
-            }
-          } else if (tag.startsWith("\\fade(")) {
-            const m = tag.match(/^\\fade\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*\)/);
-            if (m) {
-              const a1 = 1 - Number(m[1]) / 255;
-              const a2 = 1 - Number(m[2]) / 255;
-              const a3 = 1 - Number(m[3]) / 255;
-              const t1 = Number(m[4]);
-              const t2 = Number(m[5]);
-              const t3 = Number(m[6]);
-              const t4 = Number(m[7]);
-              if (elapsedMs < t1) opacity = a1;
-              else if (elapsedMs < t2) opacity = a1 + ((a2 - a1) * (elapsedMs - t1)) / Math.max(1, t2 - t1);
-              else if (elapsedMs < t3) opacity = a2;
-              else if (elapsedMs < t4) opacity = a2 + ((a3 - a2) * (elapsedMs - t3)) / Math.max(1, t4 - t3);
-              else opacity = a3;
-            }
-          } else if (tag.startsWith("\\fad(")) {
-            const m = tag.match(/^\\fad\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*\)/);
-            if (m) {
-              const fIn = Number(m[1]);
-              const fOut = Number(m[2]);
-              let fo = 1;
-              if (fIn > 0 && elapsedMs < fIn) fo = Math.min(fo, elapsedMs / fIn);
-              const rem = totalMs - elapsedMs;
-              if (fOut > 0 && rem < fOut) fo = Math.min(fo, rem / fOut);
-              opacity = Math.max(0, Math.min(1, fo));
-            }
-          } else if (tag.startsWith("\\frz") || tag.startsWith("\\fr")) {
-            const m = tag.match(/^\\frz?([+-]?[0-9.]+)/);
-            if (m) rotateDeg = -Number(m[1]); // ASS positive \frz rotates CCW
-          } else if (tag.startsWith("\\fscx")) {
-            const m = tag.match(/^\\fscx([0-9.]+)/);
-            if (m) scaleX = Math.max(0.1, Number(m[1]) / 100);
-          } else if (tag.startsWith("\\fscy")) {
-            const m = tag.match(/^\\fscy([0-9.]+)/);
-            if (m) scaleY = Math.max(0.1, Number(m[1]) / 100);
-          } else if (tag.startsWith("\\fsp")) {
-            const m = tag.match(/^\\fsp([+-]?[0-9.]+)/);
-            if (m) cur.spacing = Number(m[1]);
-          } else if (tag.startsWith("\\fn")) {
-            const name = tag.slice(3).trim();
-            if (name) cur.fontName = name;
-          } else if (tag.startsWith("\\fs")) {
-            const m = tag.match(/^\\fs([0-9.]+)/);
-            if (m) cur.fontSize = Math.max(8, Number(m[1]));
-          } else if (tag.startsWith("\\bord")) {
-            const m = tag.match(/^\\bord([0-9.]+)/);
-            if (m) cur.outline = Number(m[1]);
-          } else if (tag.startsWith("\\shad")) {
-            const m = tag.match(/^\\shad([0-9.]+)/);
-            if (m) cur.shadow = Number(m[1]);
-          } else if (tag.startsWith("\\blur") || tag.startsWith("\\be")) {
-            const m = tag.match(/^\\(?:blur|be)([0-9.]+)/);
-            if (m) blurPx = Number(m[1]) * scale;
-          } else if (tag.startsWith("\\1c") || tag.startsWith("\\c&")) {
-            const m = tag.match(/^\\1?c(&H[0-9A-Fa-f]+&?)/);
-            if (m) cur.primaryColor = parseAssColor(m[1]);
-          } else if (tag.startsWith("\\2c")) {
-            const m = tag.match(/^\\2c(&H[0-9A-Fa-f]+&?)/);
-            if (m) cur.secondaryColor = parseAssColor(m[1]);
-          } else if (tag.startsWith("\\3c")) {
-            const m = tag.match(/^\\3c(&H[0-9A-Fa-f]+&?)/);
-            if (m) cur.outlineColor = parseAssColor(m[1]);
-          } else if (tag.startsWith("\\alpha") || tag.startsWith("\\1a")) {
-            const m = tag.match(/^\\(?:alpha|1a)(&H[0-9A-Fa-f]+&?)/);
-            if (m) {
-              const av = parseAssAlpha(m[1]);
-              cur.primaryColor = applyAlphaToRgba(cur.primaryColor, av);
-              if (tag.startsWith("\\alpha")) {
-                cur.outlineColor = applyAlphaToRgba(cur.outlineColor, av);
-              }
-            }
-          } else if (tag === "\\b1" || tag.startsWith("\\b7") || tag.startsWith("\\b8") || tag.startsWith("\\b9")) {
-            cur.bold = true;
-          } else if (tag === "\\b0" || tag.startsWith("\\b4")) {
-            cur.bold = false;
-          } else if (tag === "\\i1") {
-            cur.italic = true;
-          } else if (tag === "\\i0") {
-            cur.italic = false;
-          } else if (tag === "\\u1") {
-            cur.underline = true;
-          } else if (tag === "\\u0") {
-            cur.underline = false;
-          } else if (tag === "\\s1") {
-            cur.strikeOut = true;
-          } else if (tag === "\\s0") {
-            cur.strikeOut = false;
-          } else if (tag.startsWith("\\r")) {
-            const targetName = tag.slice(2).trim();
-            const resetStyle = (targetName && doc.styles[targetName]) || baseStyle;
-            cur = makeSpanState(resetStyle);
-          } else if (/^\\(?:kf|ko|K|k)\d+/.test(tag)) {
-            const m = tag.match(/^\\(?:kf|ko|K|k)(\d+)/);
-            if (m) {
-              const durMs = Number(m[1]) * 10;
-              cur.karaokeStartMs = karaokeCursorMs;
-              cur.karaokeDurMs = Math.max(1, durMs);
-              karaokeCursorMs += durMs;
+      const applySingleTag = (tag: string, blendP: number | null) => {
+        if (tag.startsWith("\\t(")) {
+          if (blendP !== null) return; // avoid infinite recursion
+          const parsedT = parseTransformTag(tag, elapsedMs, totalMs);
+          if (parsedT && parsedT.p > 0) {
+            const innerTags = splitAssOverrideTags(parsedT.innerTags);
+            for (const it of innerTags) {
+              applySingleTag(it, parsedT.p);
             }
           }
+          return;
+        }
+        const mixNum = (from: number, to: number) => (blendP === null ? to : lerp(from, to, blendP));
+        const mixCol = (from: string, to: string) => (blendP === null ? to : lerpRgbaString(from, to, blendP));
+
+        if (tag.startsWith("\\an")) {
+          const m = tag.match(/^\\an([1-9])/);
+          if (m && (blendP === null || blendP >= 0.5)) alignment = Number(m[1]);
+        } else if (tag.startsWith("\\move(")) {
+          const m = tag.match(/^\\move\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)(?:\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+))?\s*\)/);
+          if (m) {
+            const x1 = Number(m[1]);
+            const y1 = Number(m[2]);
+            const x2 = Number(m[3]);
+            const y2 = Number(m[4]);
+            const t1 = m[5] !== undefined ? Number(m[5]) : 0;
+            const t2 = m[6] !== undefined && Number(m[6]) > t1 ? Number(m[6]) : totalMs;
+            const p = Math.max(0, Math.min(1, (elapsedMs - t1) / Math.max(1, t2 - t1)));
+            posXPct = ((x1 + (x2 - x1) * p) / doc.playResX) * 100;
+            posYPct = ((y1 + (y2 - y1) * p) / doc.playResY) * 100;
+          }
+        } else if (tag.startsWith("\\pos(")) {
+          const m = tag.match(/^\\pos\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*\)/);
+          if (m) {
+            posXPct = (Number(m[1]) / doc.playResX) * 100;
+            posYPct = (Number(m[2]) / doc.playResY) * 100;
+          }
+        } else if (tag.startsWith("\\fade(")) {
+          const m = tag.match(/^\\fade\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*\)/);
+          if (m) {
+            const a1 = 1 - Number(m[1]) / 255;
+            const a2 = 1 - Number(m[2]) / 255;
+            const a3 = 1 - Number(m[3]) / 255;
+            const t1 = Number(m[4]);
+            const t2 = Number(m[5]);
+            const t3 = Number(m[6]);
+            const t4 = Number(m[7]);
+            if (elapsedMs < t1) opacity = a1;
+            else if (elapsedMs < t2) opacity = a1 + ((a2 - a1) * (elapsedMs - t1)) / Math.max(1, t2 - t1);
+            else if (elapsedMs < t3) opacity = a2;
+            else if (elapsedMs < t4) opacity = a2 + ((a3 - a2) * (elapsedMs - t3)) / Math.max(1, t4 - t3);
+            else opacity = a3;
+          }
+        } else if (tag.startsWith("\\fad(")) {
+          const m = tag.match(/^\\fad\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*\)/);
+          if (m) {
+            const fIn = Number(m[1]);
+            const fOut = Number(m[2]);
+            let fo = 1;
+            if (fIn > 0 && elapsedMs < fIn) fo = Math.min(fo, elapsedMs / fIn);
+            const rem = totalMs - elapsedMs;
+            if (fOut > 0 && rem < fOut) fo = Math.min(fo, rem / fOut);
+            opacity = Math.max(0, Math.min(1, fo));
+          }
+        } else if (tag.startsWith("\\frz") || tag.startsWith("\\fr")) {
+          const m = tag.match(/^\\frz?([+-]?[0-9.]+)/);
+          if (m) rotateDeg = mixNum(rotateDeg, -Number(m[1])); // ASS positive \frz rotates CCW
+        } else if (tag.startsWith("\\fscx")) {
+          const m = tag.match(/^\\fscx([0-9.]+)/);
+          if (m) scaleX = Math.max(0.1, mixNum(scaleX, Number(m[1]) / 100));
+        } else if (tag.startsWith("\\fscy")) {
+          const m = tag.match(/^\\fscy([0-9.]+)/);
+          if (m) scaleY = Math.max(0.1, mixNum(scaleY, Number(m[1]) / 100));
+        } else if (tag.startsWith("\\fsp")) {
+          const m = tag.match(/^\\fsp([+-]?[0-9.]+)/);
+          if (m) cur.spacing = mixNum(cur.spacing, Number(m[1]));
+        } else if (tag.startsWith("\\fn")) {
+          const name = tag.slice(3).trim();
+          if (name && (blendP === null || blendP >= 0.5)) cur.fontName = name;
+        } else if (tag.startsWith("\\fs")) {
+          const m = tag.match(/^\\fs([0-9.]+)/);
+          if (m) cur.fontSize = Math.max(8, mixNum(cur.fontSize, Number(m[1])));
+        } else if (tag.startsWith("\\bord")) {
+          const m = tag.match(/^\\bord([0-9.]+)/);
+          if (m) cur.outline = Math.max(0, mixNum(cur.outline, Number(m[1])));
+        } else if (tag.startsWith("\\shad")) {
+          const m = tag.match(/^\\shad([0-9.]+)/);
+          if (m) cur.shadow = Math.max(0, mixNum(cur.shadow, Number(m[1])));
+        } else if (tag.startsWith("\\blur") || tag.startsWith("\\be")) {
+          const m = tag.match(/^\\(?:blur|be)([0-9.]+)/);
+          if (m) blurPx = Math.max(0, mixNum(blurPx, Number(m[1]) * scale));
+        } else if (tag.startsWith("\\1c") || tag.startsWith("\\c&")) {
+          const m = tag.match(/^\\1?c(&H[0-9A-Fa-f]+&?)/);
+          if (m) cur.primaryColor = mixCol(cur.primaryColor, parseAssColor(m[1]));
+        } else if (tag.startsWith("\\2c")) {
+          const m = tag.match(/^\\2c(&H[0-9A-Fa-f]+&?)/);
+          if (m) cur.secondaryColor = mixCol(cur.secondaryColor, parseAssColor(m[1]));
+        } else if (tag.startsWith("\\3c")) {
+          const m = tag.match(/^\\3c(&H[0-9A-Fa-f]+&?)/);
+          if (m) cur.outlineColor = mixCol(cur.outlineColor, parseAssColor(m[1]));
+        } else if (tag.startsWith("\\alpha")) {
+          const m = tag.match(/^\\alpha(&H[0-9A-Fa-f]+&?)/);
+          if (m) {
+            const targetA = parseAssAlpha(m[1]);
+            const curP = parseRgbaTuple(cur.primaryColor).a;
+            const curO = parseRgbaTuple(cur.outlineColor).a;
+            const nextP = mixNum(curP, targetA);
+            const nextO = mixNum(curO, targetA);
+            cur.primaryColor = applyAlphaToRgba(cur.primaryColor, nextP);
+            cur.outlineColor = applyAlphaToRgba(cur.outlineColor, nextO);
+            if (blendP !== null) {
+              opacity = Math.max(0, Math.min(1, mixNum(opacity, targetA)));
+            }
+          }
+        } else if (tag.startsWith("\\1a")) {
+          const m = tag.match(/^\\1a(&H[0-9A-Fa-f]+&?)/);
+          if (m) {
+            const targetA = parseAssAlpha(m[1]);
+            const curA = parseRgbaTuple(cur.primaryColor).a;
+            cur.primaryColor = applyAlphaToRgba(cur.primaryColor, mixNum(curA, targetA));
+          }
+        } else if (tag.startsWith("\\3a")) {
+          const m = tag.match(/^\\3a(&H[0-9A-Fa-f]+&?)/);
+          if (m) {
+            const targetA = parseAssAlpha(m[1]);
+            const curA = parseRgbaTuple(cur.outlineColor).a;
+            cur.outlineColor = applyAlphaToRgba(cur.outlineColor, mixNum(curA, targetA));
+          }
+        } else if (tag === "\\b1" || tag.startsWith("\\b7") || tag.startsWith("\\b8") || tag.startsWith("\\b9")) {
+          if (blendP === null || blendP >= 0.5) cur.bold = true;
+        } else if (tag === "\\b0" || tag.startsWith("\\b4")) {
+          if (blendP === null || blendP >= 0.5) cur.bold = false;
+        } else if (tag === "\\i1") {
+          if (blendP === null || blendP >= 0.5) cur.italic = true;
+        } else if (tag === "\\i0") {
+          if (blendP === null || blendP >= 0.5) cur.italic = false;
+        } else if (tag === "\\u1") {
+          if (blendP === null || blendP >= 0.5) cur.underline = true;
+        } else if (tag === "\\u0") {
+          if (blendP === null || blendP >= 0.5) cur.underline = false;
+        } else if (tag === "\\s1") {
+          if (blendP === null || blendP >= 0.5) cur.strikeOut = true;
+        } else if (tag === "\\s0") {
+          if (blendP === null || blendP >= 0.5) cur.strikeOut = false;
+        } else if (tag.startsWith("\\r") && blendP === null) {
+          const targetName = tag.slice(2).trim();
+          const resetStyle = (targetName && doc.styles[targetName]) || baseStyle;
+          cur = makeSpanState(resetStyle);
+        } else if (/^\\(?:kf|ko|K|k)\d+/.test(tag) && blendP === null) {
+          const m = tag.match(/^\\(?:kf|ko|K|k)(\d+)/);
+          if (m) {
+            const durMs = Number(m[1]) * 10;
+            cur.karaokeStartMs = karaokeCursorMs;
+            cur.karaokeDurMs = Math.max(1, durMs);
+            karaokeCursorMs += durMs;
+          }
+        }
+      };
+
+      const applyTagBlock = (block: string) => {
+        const inner = block.slice(1, -1);
+        const tags = splitAssOverrideTags(inner);
+        for (const tag of tags) {
+          applySingleTag(tag, null);
         }
       };
 
@@ -532,6 +687,7 @@ export function renderActiveAssCues(
         posXPct,
         posYPct,
         marginVPct: Math.max(2, Math.min(40, marginVPx * 100)),
+        stackOffsetPx: 0,
         opacity: Math.max(0, Math.min(1, opacity)),
         rotateDeg,
         scaleX,
@@ -543,6 +699,26 @@ export function renderActiveAssCues(
       const joined = c.textLines.join("").trim();
       return joined.length > 0 && !joined.startsWith("m ");
     });
+
+  // Collision stacking for non-positioned overlapping dialogue lines (bottom, top, middle zones)
+  const zoneAccum = { bottom: 0, top: 0, middle: 0 };
+  for (const cue of rendered) {
+    if (cue.posXPct !== null || cue.posYPct !== null) {
+      cue.stackOffsetPx = 0;
+      continue;
+    }
+    const zone: "bottom" | "top" | "middle" =
+      cue.alignment >= 7 ? "top" : cue.alignment >= 4 ? "middle" : "bottom";
+    cue.stackOffsetPx = zoneAccum[zone];
+    const maxSpanFs = cue.lines.reduce(
+      (maxFs, ln) => Math.max(maxFs, ...ln.map((sp) => sp.fontSizePx), cue.fontSizePx),
+      cue.fontSizePx
+    );
+    const visualLines = Math.max(1, cue.textLines.filter((t) => t.trim().length > 0).length);
+    zoneAccum[zone] += visualLines * maxSpanFs * 1.36 + 6;
+  }
+
+  return rendered;
 }
 
 export function parseVttCues(vtt: string): SubtitleCueSimple[] {

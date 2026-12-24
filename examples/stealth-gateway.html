@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>BunkaiPlayer — Stealth Anti-IDM v2 + Signed Key Gateway</title>
+    <title>BunkaiPlayer v1.1 — Stealth v2 + ECDH P-256 Key Gateway v3</title>
     <style>
       body { margin: 0; padding: 24px; background: #090b10; color: #f1f5f9; font-family: Inter, "Noto Sans Thai", sans-serif; }
       .wrap { max-width: 960px; margin: 0 auto; }
@@ -11,34 +11,31 @@
   </head>
   <body>
     <div class="wrap">
-      <h2>Stealth Anti-IDM v2 (manifest.bin + vault.bin)</h2>
-      <bunkai-player id="player"></bunkai-player>
+      <h2>Stealth v2 (manifest.bin + Private vault.bin) via ECDH P-256 Key Gateway v3</h2>
+      <!-- Option A: Declarative attributes (player auto-performs POST /api/session ECDH handshake & auto-refreshes tokens) -->
+      <bunkai-player
+        id="player"
+        src="https://cdn.example.com/bunkai-vod/series-ep01/manifest.bin"
+        metadata="https://cdn.example.com/bunkai-vod/series-ep01/metadata.json"
+        stream-prefix="series-ep01"
+        session-endpoint="https://key-gw.example.com/api/session"
+        catalog-url="https://cdn.example.com/bunkai-vod/catalog.json"
+        watermark="USER-8842 · Protected Stream"
+        accent="#06b6d4"
+      ></bunkai-player>
     </div>
 
     <script src="../dist/bunkai-player.js"></script>
     <script>
-      const S3_BASE = "https://cdn.example.com/bunkai-vod";
-      const GATEWAY = "https://key-gw.example.com";
-      const PREFIX = "bakugan-s01e12-av1-stealthv2";
-
-      async function boot() {
-        // 1. ขอ Session Token อายุ 120 วินาที + Dynamic ep_key (จาก vault.bin)
-        const r = await fetch(`${GATEWAY}/api/session?prefix=${encodeURIComponent(PREFIX)}`, { cache: "no-store" });
-        const sess = await r.json();
-
-        // 2. ผูกเข้า <bunkai-player>
-        const player = document.getElementById("player");
-        player.setAttribute("key-gateway", sess.key_gateway);
-        player.setAttribute("stream-prefix", PREFIX);
-        player.setAttribute("gateway-token", sess.token);
-        if (sess.ep_key) player.setAttribute("ep-key", sess.ep_key);
-        player.setAttribute("watermark", "USER-8842 · Protected Stream");
-        player.setAttribute("catalog-url", `${S3_BASE}/catalog.json`);
-        player.setAttribute("session-endpoint", `${GATEWAY}/api/session`);
-        player.setAttribute("src", `${S3_BASE}/${PREFIX}/manifest.bin`);
-      }
-
-      boot().catch(console.error);
+      // Option B: Programmatic API (recommended when passing a per-page ticket or auth header in memory)
+      // const player = document.getElementById("player");
+      // await player.loadSecureStream({
+      //   src: "https://cdn.example.com/bunkai-vod/series-ep01/manifest.bin",
+      //   prefix: "series-ep01",
+      //   sessionEndpoint: "https://key-gw.example.com/api/session",
+      //   pageTicket: "signed-session-ticket",
+      //   ticketHeader: "X-Bunkai-Ticket",
+      // });
     </script>
   </body>
 </html>

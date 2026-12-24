@@ -1,10 +1,9 @@
 // BunkaiHLS 5-Layer Stealth Anti-IDM / Anti-Downloader Client Module
 // Wire spec matches src-tauri/src/stealth.rs byte-for-byte.
+// Legacy Stealth v1 static master keys have been retired in favor of Stealth v2 Vault + ECDH v3.
 
-const STEALTH_MASTER_KEY_STR = "BunkaiHLS_Stealth_Shield_2026_v1";
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
-const MASTER_KEY = ENC.encode(STEALTH_MASTER_KEY_STR);
 const TAG_MANIFEST = ENC.encode("MANIFEST");
 const TAG_MMAC = ENC.encode("MMAC");
 const TAG_KEYWRAP = ENC.encode("KEYWRAP");
@@ -72,9 +71,9 @@ export function sha256(msg: Uint8Array): Uint8Array {
   return out;
 }
 
-function concatBytes(...parts: Uint8Array[]): Uint8Array {
+function concatBytes(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const total = parts.reduce((n, p) => n + p.length, 0);
-  const out = new Uint8Array(total);
+  const out = new Uint8Array(new ArrayBuffer(total));
   let pos = 0;
   for (const p of parts) {
     out.set(p, pos);
@@ -111,23 +110,21 @@ export function decryptManifestBnkm1(wire: string, epKeyHex?: string): string {
   const trimmed = wire.trim();
   const parts = trimmed.split(".");
   if (parts.length < 4 || (parts[0] !== "BNKM1" && parts[0] !== "BNKM2")) {
-    throw new Error("Invalid BNKM1/BNKM2 manifest envelope");
+    throw new Error("Invalid BNKM2 manifest envelope");
   }
-  const keyBytes =
-    parts[0] === "BNKM2"
-      ? (() => {
-          if (!epKeyHex || epKeyHex.length !== 64) {
-            throw new Error("Missing dynamic ep_key for BNKM2 manifest");
-          }
-          return hexToBytes(epKeyHex);
-        })()
-      : MASTER_KEY;
+  if (parts[0] === "BNKM1") {
+    throw new Error("Legacy Stealth v1 static key has been retired; re-package with Stealth v2 Vault");
+  }
+  if (!epKeyHex || epKeyHex.length !== 64) {
+    throw new Error("Missing dynamic ep_key for BNKM2 manifest");
+  }
+  const keyBytes = hexToBytes(epKeyHex);
   const nonce8 = hexToBytes(parts[1]);
   const macHex = parts[2].toLowerCase();
   const ct = base64ToBytes(parts.slice(3).join("."));
   const expectedMac = bytesToHex(sha256(concatBytes(keyBytes, TAG_MMAC, nonce8, ct)).slice(0, 8));
   if (expectedMac !== macHex) {
-    throw new Error(`${parts[0]} manifest MAC mismatch`);
+    throw new Error("BNKM2 manifest MAC mismatch");
   }
 
   const plain = new Uint8Array(ct.length);
@@ -154,15 +151,13 @@ export function isBnkk1Key(buf: ArrayBuffer): boolean {
 export function unwrapKeyBnkk1(buf: ArrayBuffer, epKeyHex?: string): ArrayBuffer {
   if (!isBnkk1Key(buf)) throw new Error("Invalid BNKK1 key envelope");
   const b = new Uint8Array(buf);
-  const isV2 = b[5] === 0x02;
-  const keyBytes = isV2
-    ? (() => {
-        if (!epKeyHex || epKeyHex.length !== 64) {
-          throw new Error("Missing dynamic ep_key for BNKK1 v2 key");
-        }
-        return hexToBytes(epKeyHex);
-      })()
-    : MASTER_KEY;
+  if (b[5] !== 0x02) {
+    throw new Error("Legacy Stealth v1 static key has been retired; re-package with Stealth v2 Vault");
+  }
+  if (!epKeyHex || epKeyHex.length !== 64) {
+    throw new Error("Missing dynamic ep_key for BNKK1 v2 key");
+  }
+  const keyBytes = hexToBytes(epKeyHex);
   const salt16 = b.slice(8, 24);
   const mask16 = sha256(concatBytes(keyBytes, TAG_KEYWRAP, salt16)).slice(0, 16);
   const cek = new Uint8Array(16);
@@ -186,15 +181,13 @@ export function isBnks1Segment(buf: ArrayBuffer): boolean {
 export function unscrambleSegmentBnks1(buf: ArrayBuffer, epKeyHex?: string): ArrayBuffer {
   if (!isBnks1Segment(buf)) throw new Error("Invalid BNKS1 segment envelope");
   const b = new Uint8Array(buf);
-  const isV2 = b[5] === 0x02;
-  const keyBytes = isV2
-    ? (() => {
-        if (!epKeyHex || epKeyHex.length !== 64) {
-          throw new Error("Missing dynamic ep_key for BNKS1 v2 segment");
-        }
-        return hexToBytes(epKeyHex);
-      })()
-    : MASTER_KEY;
+  if (b[5] !== 0x02) {
+    throw new Error("Legacy Stealth v1 static key has been retired; re-package with Stealth v2 Vault");
+  }
+  if (!epKeyHex || epKeyHex.length !== 64) {
+    throw new Error("Missing dynamic ep_key for BNKS1 v2 segment");
+  }
+  const keyBytes = hexToBytes(epKeyHex);
   const nonce6 = b.slice(6, 12);
   const m0 = sha256(concatBytes(keyBytes, TAG_SEG0, nonce6));
   const m1 = sha256(concatBytes(keyBytes, TAG_SEG1, nonce6));
@@ -206,40 +199,217 @@ export function unscrambleSegmentBnks1(buf: ArrayBuffer, epKeyHex?: string): Arr
   return out.buffer;
 }
 
-// Layer 4: Anti-MSE Hook Guard (locks native addSourceBuffer & appendBuffer before extensions patch them)
+function bytesToB64url(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64urlToBytes(b64u: string): Uint8Array<ArrayBuffer> {
+  const padded = b64u.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64u.length + 3) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export interface EphemeralEcdhClient {
+  privateKey: CryptoKey;
+  clientPubB64: string;
+}
+
+export async function createEphemeralEcdhClient(): Promise<EphemeralEcdhClient> {
+  const kp = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    ["deriveBits"]
+  );
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  return {
+    privateKey: kp.privateKey,
+    clientPubB64: bytesToB64url(rawPub),
+  };
+}
+
+export async function unsealEcdhSessionPayload(
+  privateKey: CryptoKey,
+  serverPubB64: string,
+  ivB64: string,
+  sealedB64: string,
+  prefix: string
+): Promise<{ ep_key?: string }> {
+  const srvPubRaw = b64urlToBytes(serverPubB64);
+  const srvKey = await crypto.subtle.importKey(
+    "raw",
+    srvPubRaw,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    []
+  );
+  const sharedBits = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: "ECDH", public: srvKey }, privateKey, 256)
+  );
+  const keyMat = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", concatBytes(sharedBits, ENC.encode(`BUNKAI_SESSION_V3:${prefix}`)))
+  );
+  sharedBits.fill(0);
+  const aesKey = await crypto.subtle.importKey("raw", keyMat, { name: "AES-GCM" }, false, ["decrypt"]);
+  keyMat.fill(0);
+  const pt = new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: b64urlToBytes(ivB64) },
+      aesKey,
+      b64urlToBytes(sealedB64)
+    )
+  );
+  const text = DEC.decode(pt);
+  pt.fill(0);
+  return JSON.parse(text) as { ep_key?: string };
+}
+
+export function isBnkw3Key(buf: ArrayBuffer): boolean {
+  if (buf.byteLength !== 115) return false;
+  const b = new Uint8Array(buf);
+  return (
+    b[0] === 0x42 && b[1] === 0x4e && b[2] === 0x4b && b[3] === 0x57 &&
+    b[4] === 0x33 && b[5] === 0x01
+  );
+}
+
+export async function unwrapKeyBnkw3(
+  buf: ArrayBuffer,
+  privateKey: CryptoKey,
+  prefix: string
+): Promise<ArrayBuffer> {
+  if (!isBnkw3Key(buf)) throw new Error("Invalid BNKW3 key envelope");
+  const b = new Uint8Array(buf);
+  const srvPubRaw = b.slice(6, 71);
+  const iv = b.slice(71, 83);
+  const ct = b.slice(83, 115);
+  const srvKey = await crypto.subtle.importKey(
+    "raw",
+    srvPubRaw,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    []
+  );
+  const sharedBits = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: "ECDH", public: srvKey }, privateKey, 256)
+  );
+  const keyMat = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", concatBytes(sharedBits, ENC.encode(`BUNKAI_CEK_V3:${prefix}`)))
+  );
+  sharedBits.fill(0);
+  const aesKey = await crypto.subtle.importKey("raw", keyMat, { name: "AES-GCM" }, false, ["decrypt"]);
+  keyMat.fill(0);
+  const cekBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct);
+  if (cekBuf.byteLength !== 16) throw new Error("BNKW3 decrypted key length invalid");
+  return cekBuf;
+}
+
 let mseGuardInstalled = false;
+let mseTamperedAtInit = false;
+let nativeToStringRef: (() => string) | null = null;
 let nativeAppendRef: ((data: BufferSource) => void) | null = null;
 let nativeAddBufRef: ((type: string) => SourceBuffer) | null = null;
+
+function checkNativeFn(fn: unknown, ts: () => string): boolean {
+  try {
+    return typeof fn === "function" && ts.call(fn).includes("[native code]");
+  } catch {
+    return false;
+  }
+}
 
 export function installMseHookGuard(): void {
   if (mseGuardInstalled) return;
   mseGuardInstalled = true;
-  if (typeof MediaSource === "undefined" || typeof SourceBuffer === "undefined") return;
-  try {
-    nativeAddBufRef = MediaSource.prototype.addSourceBuffer;
-    nativeAppendRef = SourceBuffer.prototype.appendBuffer;
-    Object.defineProperty(MediaSource.prototype, "addSourceBuffer", {
-      value: nativeAddBufRef,
-      writable: false,
-      configurable: false,
-    });
-    Object.defineProperty(SourceBuffer.prototype, "appendBuffer", {
-      value: nativeAppendRef,
-      writable: false,
-      configurable: false,
-    });
-  } catch {
-    // Property may already be locked or non-configurable
+  if (typeof window === "undefined") return;
+  const early = (window as unknown as {
+    __bkMseState?: { t?: boolean; asb?: (type: string) => SourceBuffer; ab?: (data: BufferSource) => void };
+  }).__bkMseState;
+  if (early?.t) mseTamperedAtInit = true;
+  if (early?.asb) nativeAddBufRef = early.asb;
+  if (early?.ab) nativeAppendRef = early.ab;
+
+  nativeToStringRef = Function.prototype.toString;
+  if (!checkNativeFn(nativeToStringRef, nativeToStringRef)) {
+    mseTamperedAtInit = true;
+  }
+
+  if (typeof MediaSource !== "undefined") {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(MediaSource.prototype, "addSourceBuffer");
+      if (!desc || desc.get || desc.set || !checkNativeFn(desc.value, nativeToStringRef)) {
+        mseTamperedAtInit = true;
+      } else {
+        nativeAddBufRef = nativeAddBufRef || desc.value;
+        Object.defineProperty(MediaSource.prototype, "addSourceBuffer", {
+          value: nativeAddBufRef,
+          writable: false,
+          configurable: false,
+        });
+      }
+    } catch {
+      // already locked non-configurable
+    }
+  }
+
+  if (typeof SourceBuffer !== "undefined") {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(SourceBuffer.prototype, "appendBuffer");
+      if (!desc || desc.get || desc.set || !checkNativeFn(desc.value, nativeToStringRef)) {
+        mseTamperedAtInit = true;
+      } else {
+        nativeAppendRef = nativeAppendRef || desc.value;
+        Object.defineProperty(SourceBuffer.prototype, "appendBuffer", {
+          value: nativeAppendRef,
+          writable: false,
+          configurable: false,
+        });
+      }
+    } catch {
+      // already locked non-configurable
+    }
+  }
+
+  if (typeof HTMLMediaElement !== "undefined") {
+    const blocked = () => {
+      throw new DOMException("Protected stream", "NotAllowedError");
+    };
+    for (const k of ["captureStream", "mozCaptureStream"] as const) {
+      try {
+        Object.defineProperty(HTMLMediaElement.prototype, k, {
+          value: blocked,
+          writable: false,
+          configurable: false,
+        });
+      } catch {
+        // already locked
+      }
+    }
   }
 }
 
 export function isMseTampered(): boolean {
+  if (mseTamperedAtInit) return true;
+  const early = (window as unknown as { __bkMseState?: { t?: boolean } }).__bkMseState;
+  if (early?.t) return true;
   if (typeof SourceBuffer === "undefined") return false;
   try {
-    const fn = SourceBuffer.prototype.appendBuffer;
-    if (nativeAppendRef && fn !== nativeAppendRef) return true;
-    const src = Function.prototype.toString.call(fn);
-    return !src.includes("[native code]");
+    const ts = nativeToStringRef || Function.prototype.toString;
+    if (!checkNativeFn(Function.prototype.toString, ts)) return true;
+    const dAppend = Object.getOwnPropertyDescriptor(SourceBuffer.prototype, "appendBuffer");
+    if (!dAppend || dAppend.get || dAppend.set) return true;
+    if (nativeAppendRef && dAppend.value !== nativeAppendRef) return true;
+    if (!checkNativeFn(dAppend.value, ts)) return true;
+    if (typeof MediaSource !== "undefined") {
+      const dAdd = Object.getOwnPropertyDescriptor(MediaSource.prototype, "addSourceBuffer");
+      if (!dAdd || dAdd.get || dAdd.set) return true;
+      if (nativeAddBufRef && dAdd.value !== nativeAddBufRef) return true;
+      if (!checkNativeFn(dAdd.value, ts)) return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -251,9 +421,16 @@ export interface StealthLoaderOptions {
   authToken?: string;
   gatewayToken?: string;
   epKey?: string;
+  ecdhPrivateKey?: CryptoKey | null;
+  clientPubB64?: string;
   applyAuthToUrl?: (url: string) => string;
   onStealthDetected?: (version?: 1 | 2) => void;
+  needsKeySessionRefresh?: () => boolean;
+  refreshKeySession?: () => Promise<void>;
+  onKeyFetched?: () => void;
 }
+
+const KEY_PATH_RE = /\/(key\.bin|enc\.key)$/i;
 
 export function createBunkaiHlsLoader(
   HlsClass: any,
@@ -261,89 +438,150 @@ export function createBunkaiHlsLoader(
 ): any {
   const BaseLoader = HlsClass.DefaultConfig.loader;
   return class BunkaiStealthLoader extends BaseLoader {
+    private aborted = false;
+
+    abort() {
+      this.aborted = true;
+      super.abort?.();
+    }
+
     load(context: any, config: any, callbacks: any) {
-      const opts = getOpts();
+      this.aborted = false;
       const rawUrl = String(context.url || "");
       const cleanPath = rawUrl.split("?")[0];
+      const isKeyReq = KEY_PATH_RE.test(cleanPath);
 
-      // Preserve the original context object untouched because hls.js KeyLoader
-      // indexes keyLoaderInfo by the original manifest URI (e.g. "../key.bin").
-      let netUrl = rawUrl;
-      // Layer 5: Redirect /key.bin fetches through Signed Key Gateway when configured
-      if (opts.keyGateway && /\/key\.bin$/i.test(cleanPath)) {
-        const sep = opts.keyGateway.includes("?") ? "&" : "?";
-        const qp = new URLSearchParams();
-        if (opts.streamPrefix) qp.set("prefix", opts.streamPrefix);
-        const tok = opts.gatewayToken || opts.authToken;
-        if (tok) qp.set("token", tok);
-        netUrl = `${opts.keyGateway}${sep}${qp.toString()}`;
-      } else if (opts.applyAuthToUrl && !/\/key\.bin$/i.test(cleanPath)) {
-        netUrl = opts.applyAuthToUrl(rawUrl);
-      }
-      const netContext = netUrl === rawUrl ? context : { ...context, url: netUrl };
-
-      const origOnSuccess = callbacks.onSuccess;
-      const origOnError = callbacks.onError;
-      const origOnTimeout = callbacks.onTimeout;
-      const origOnAbort = callbacks.onAbort;
-      const wrappedCallbacks = {
-        ...callbacks,
-        // Disable progressive partial-chunk delivery so BNKS1 header XOR unscrambles cleanly on full segment
-        onProgress: undefined,
-        onSuccess: (response: any, stats: any, _ctx: any, networkDetails: any) => {
+      const issueLoad = async (allowRetry: boolean) => {
+        if (this.aborted) return;
+        let opts = getOpts();
+        if (isKeyReq && opts.keyGateway && opts.refreshKeySession && opts.needsKeySessionRefresh?.()) {
           try {
-            if (typeof response.data === "string" && isBnkm1Manifest(response.data)) {
-              const isV2 = response.data.trimStart().startsWith("BNKM2.");
-              response.data = decryptManifestBnkm1(response.data, opts.epKey);
-              opts.onStealthDetected?.(isV2 ? 2 : 1);
-            } else if (response.data instanceof ArrayBuffer) {
-              if (isBnkk1Key(response.data)) {
-                const isV2 = new Uint8Array(response.data)[5] === 0x02;
-                const unwrapped = unwrapKeyBnkk1(response.data, opts.epKey);
-                response.data = unwrapped;
-                stats.loaded = 16;
-                stats.total = 16;
-                opts.onStealthDetected?.(isV2 ? 2 : 1);
-              } else if (isBnks1Segment(response.data)) {
-                const isV2 = new Uint8Array(response.data)[5] === 0x02;
-                const unscrambled = unscrambleSegmentBnks1(response.data, opts.epKey);
-                response.data = unscrambled;
-                stats.loaded = unscrambled.byteLength;
-                stats.total = unscrambled.byteLength;
-                opts.onStealthDetected?.(isV2 ? 2 : 1);
-              }
-            }
-            origOnSuccess(response, stats, context, networkDetails);
-          } catch (err) {
-            origOnError?.(
-              { code: 0, text: `Stealth decode failed: ${String(err)}` },
-              context,
-              networkDetails,
-              stats
-            );
+            await opts.refreshKeySession();
+          } catch {
+            // proceed with existing creds so caller surfaces real HTTP status
           }
-        },
-        ...(origOnError
-          ? {
-              onError: (response: any, _ctx: any, networkDetails: any, stats: any) =>
-                origOnError(response, context, networkDetails, stats),
+          if (this.aborted) return;
+          opts = getOpts();
+        }
+
+        // Preserve the original context object untouched because hls.js KeyLoader
+        // indexes keyLoaderInfo by the original manifest URI (e.g. "../key.bin").
+        let netUrl = rawUrl;
+        if (opts.keyGateway && isKeyReq) {
+          const sep = opts.keyGateway.includes("?") ? "&" : "?";
+          const qp = new URLSearchParams();
+          if (opts.streamPrefix) qp.set("prefix", opts.streamPrefix);
+          const tok = opts.gatewayToken || opts.authToken;
+          if (tok) qp.set("token", tok);
+          if (opts.clientPubB64) qp.set("pub", opts.clientPubB64);
+          netUrl = `${opts.keyGateway}${sep}${qp.toString()}`;
+          opts.onKeyFetched?.();
+        } else if (opts.applyAuthToUrl && !isKeyReq) {
+          netUrl = opts.applyAuthToUrl(rawUrl);
+        }
+        const netContext = netUrl === rawUrl ? context : { ...context, url: netUrl };
+
+        const origOnSuccess = callbacks.onSuccess;
+        const origOnError = callbacks.onError;
+        const origOnTimeout = callbacks.onTimeout;
+        const origOnAbort = callbacks.onAbort;
+        const wrappedCallbacks = {
+          ...callbacks,
+          // Disable progressive partial-chunk delivery so BNKS1 header XOR unscrambles cleanly on full segment
+          onProgress: undefined,
+          onSuccess: (response: any, stats: any, _ctx: any, networkDetails: any) => {
+            try {
+              const liveOpts = getOpts();
+              if (typeof response.data === "string" && isBnkm1Manifest(response.data)) {
+                response.data = decryptManifestBnkm1(response.data, liveOpts.epKey);
+                liveOpts.onStealthDetected?.(2);
+              } else if (response.data instanceof ArrayBuffer) {
+                if (isBnkw3Key(response.data)) {
+                  if (!liveOpts.ecdhPrivateKey) {
+                    throw new Error("Missing ephemeral ECDH key for BNKW3 key envelope");
+                  }
+                  unwrapKeyBnkw3(response.data, liveOpts.ecdhPrivateKey, liveOpts.streamPrefix || "")
+                    .then((unwrapped) => {
+                      response.data = unwrapped;
+                      stats.loaded = 16;
+                      stats.total = 16;
+                      liveOpts.onStealthDetected?.(2);
+                      origOnSuccess(response, stats, context, networkDetails);
+                    })
+                    .catch((err) => {
+                      origOnError?.(
+                        { code: 0, text: `BNKW3 key unwrap failed: ${String(err)}` },
+                        context,
+                        networkDetails,
+                        stats
+                      );
+                    });
+                  return;
+                }
+                if (isBnkk1Key(response.data)) {
+                  const unwrapped = unwrapKeyBnkk1(response.data, liveOpts.epKey);
+                  response.data = unwrapped;
+                  stats.loaded = 16;
+                  stats.total = 16;
+                  liveOpts.onStealthDetected?.(2);
+                } else if (isBnks1Segment(response.data)) {
+                  const unscrambled = unscrambleSegmentBnks1(response.data, liveOpts.epKey);
+                  response.data = unscrambled;
+                  stats.loaded = unscrambled.byteLength;
+                  stats.total = unscrambled.byteLength;
+                  liveOpts.onStealthDetected?.(2);
+                }
+              }
+              origOnSuccess(response, stats, context, networkDetails);
+            } catch (err) {
+              origOnError?.(
+                { code: 0, text: `Stealth decode failed: ${String(err)}` },
+                context,
+                networkDetails,
+                stats
+              );
             }
-          : {}),
-        ...(origOnTimeout
-          ? {
-              onTimeout: (stats: any, _ctx: any, networkDetails: any) =>
-                origOnTimeout(stats, context, networkDetails),
-            }
-          : {}),
-        ...(origOnAbort
-          ? {
-              onAbort: (stats: any, _ctx: any, networkDetails: any) =>
-                origOnAbort(stats, context, networkDetails),
-            }
-          : {}),
+          },
+          ...(origOnError
+            ? {
+                onError: (response: any, _ctx: any, networkDetails: any, stats: any) => {
+                  const code = Number(response?.code || 0);
+                  if (
+                    allowRetry &&
+                    !this.aborted &&
+                    isKeyReq &&
+                    opts.keyGateway &&
+                    opts.refreshKeySession &&
+                    (code === 401 || code === 403)
+                  ) {
+                    void opts
+                      .refreshKeySession()
+                      .then(() => issueLoad(false))
+                      .catch(() => origOnError(response, context, networkDetails, stats));
+                    return;
+                  }
+                  origOnError(response, context, networkDetails, stats);
+                },
+              }
+            : {}),
+          ...(origOnTimeout
+            ? {
+                onTimeout: (stats: any, _ctx: any, networkDetails: any) =>
+                  origOnTimeout(stats, context, networkDetails),
+              }
+            : {}),
+          ...(origOnAbort
+            ? {
+                onAbort: (stats: any, _ctx: any, networkDetails: any) =>
+                  origOnAbort(stats, context, networkDetails),
+              }
+            : {}),
+        };
+
+        super.load(netContext, config, wrappedCallbacks);
       };
 
-      super.load(netContext, config, wrappedCallbacks);
+      void issueLoad(true);
     }
   };
 }

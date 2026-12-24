@@ -3,6 +3,34 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="strict-origin" />
+    <script>
+      (function () {
+        try {
+          var s = { t: false };
+          var ts = Function.prototype.toString;
+          var ok = function (f) { try { return typeof f === "function" && ts.call(f).indexOf("[native code]") !== -1; } catch (e) { return false; } };
+          if (!ok(ts)) s.t = true;
+          if (typeof MediaSource !== "undefined") {
+            var d1 = Object.getOwnPropertyDescriptor(MediaSource.prototype, "addSourceBuffer");
+            if (!d1 || d1.get || d1.set || !ok(d1.value)) s.t = true;
+            else { s.asb = d1.value; try { Object.defineProperty(MediaSource.prototype, "addSourceBuffer", { value: d1.value, writable: false, configurable: false }); } catch (e) {} }
+          }
+          if (typeof SourceBuffer !== "undefined") {
+            var d2 = Object.getOwnPropertyDescriptor(SourceBuffer.prototype, "appendBuffer");
+            if (!d2 || d2.get || d2.set || !ok(d2.value)) s.t = true;
+            else { s.ab = d2.value; try { Object.defineProperty(SourceBuffer.prototype, "appendBuffer", { value: d2.value, writable: false, configurable: false }); } catch (e) {} }
+          }
+          if (typeof HTMLMediaElement !== "undefined") {
+            var blk = function () { throw new DOMException("Protected stream", "NotAllowedError"); };
+            ["captureStream", "mozCaptureStream"].forEach(function (k) {
+              try { Object.defineProperty(HTMLMediaElement.prototype, k, { value: blk, writable: false, configurable: false }); } catch (e) {}
+            });
+          }
+          try { Object.defineProperty(window, "__bkMseState", { value: Object.freeze(s), writable: false, configurable: false }); } catch (e) { window.__bkMseState = s; }
+        } catch (e) {}
+      })();
+    </script>
     <title>BunkaiHLS Embed Player</title>
     <style>
       html, body {
@@ -27,14 +55,38 @@
       (async function () {
         const player = document.getElementById("player");
         const params = new URLSearchParams(location.search);
-        const hasGateway = Boolean(params.get("key_gateway"));
+        const rawAllowed = (params.get("allowed_origins") || "")
+          .split(",")
+          .map((s) => s.trim().replace(/\/+$/, ""))
+          .filter(Boolean);
+        const allowedOrigins = rawAllowed.length > 0 ? rawAllowed : [location.origin];
+        let parentOrigin = "";
+        try {
+          if (document.referrer) {
+            const refOrigin = new URL(document.referrer).origin;
+            if (allowedOrigins.includes(refOrigin)) parentOrigin = refOrigin;
+          }
+        } catch {}
+
+        const secretKeys = ["token", "ep_key", "auth_header", "ticket"];
+        const secretVals = {};
+        for (const k of secretKeys) {
+          const v = params.get(k);
+          if (v) secretVals[k] = v;
+        }
+        if (Object.keys(secretVals).length > 0) {
+          const cleanParams = new URLSearchParams(params);
+          for (const k of secretKeys) cleanParams.delete(k);
+          const cleanQs = cleanParams.toString();
+          try {
+            history.replaceState(null, "", location.pathname + (cleanQs ? "?" + cleanQs : ""));
+          } catch {}
+        }
+
         const mapAttr = {
           accent: "accent",
           poster: "poster",
           start: "start",
-          token: hasGateway ? "gateway-token" : "auth-token",
-          ep_key: "ep-key",
-          auth_header: "auth-header",
           credentials: "with-credentials",
           key_gateway: "key-gateway",
           prefix: "stream-prefix",
@@ -61,25 +113,34 @@
         }
 
         let src = params.get("src") || "";
+        const prefix = (params.get("prefix") || "").replace(/^\/+|\/+$/g, "");
         if (!src) {
           const bucket = (params.get("bucket") || location.origin + location.pathname.replace(/\/[^/]*$/, "")).replace(/\/+$/, "");
-          const prefix = (params.get("prefix") || "").replace(/^\/+|\/+$/g, "");
           if (prefix) {
-            src = bucket + "/" + prefix + "/master.m3u8";
+            src = bucket + "/" + prefix + "/manifest.bin";
           } else {
-            try {
-              const r = await fetch(bucket + "/catalog.json?t=" + Date.now(), { mode: "cors" });
-              if (r.ok) {
-                const cat = await r.json();
-                if (cat && Array.isArray(cat.items) && cat.items[0]?.master_key) {
-                  src = bucket + "/" + cat.items[0].master_key.replace(/^\/+/, "");
-                }
-              }
-            } catch {}
-            if (!src) src = bucket + "/master.m3u8";
+            src = bucket + "/master.m3u8";
           }
         }
-        player.setAttribute("src", src);
+
+        const sessApi = params.get("session_api") || "";
+        const ticketHeader = params.get("ticket_header") || undefined;
+        if (typeof player.loadSecureStream === "function" && (sessApi || secretVals.ep_key || secretVals.token || ticketHeader)) {
+          await player.loadSecureStream({
+            src,
+            prefix,
+            sessionEndpoint: sessApi || undefined,
+            pageTicket: secretVals.ticket || undefined,
+            ticketHeader,
+            keyGateway: params.get("key_gateway") || undefined,
+            epKey: secretVals.ep_key || undefined,
+            gatewayToken: secretVals.token || undefined,
+            authHeader: secretVals.auth_header || undefined,
+            autoplay: params.get("autoplay") === "1" || params.get("autoplay") === "true",
+          });
+        } else {
+          player.setAttribute("src", src);
+        }
 
         const bridgeEvents = [
           "bunkai:state",
@@ -98,18 +159,20 @@
         ];
         for (const evName of bridgeEvents) {
           player.addEventListener(evName, function (ev) {
-            if (window.parent && window.parent !== window) {
+            if (window.parent && window.parent !== window && parentOrigin) {
               const payload = evName === "bunkai:metadata"
                 ? { type: evName, meta: ev.detail }
                 : evName === "bunkai:state"
                 ? { type: evName, ...ev.detail }
                 : { type: evName, detail: ev.detail };
-              window.parent.postMessage(payload, "*");
+              window.parent.postMessage(payload, parentOrigin);
             }
           });
         }
 
         window.addEventListener("message", function (ev) {
+          if (!allowedOrigins.includes(ev.origin)) return;
+          parentOrigin = ev.origin;
           const msg = ev.data;
           if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
           if (msg.type === "bunkai:seek" && typeof msg.time === "number") {
@@ -119,15 +182,23 @@
           } else if (msg.type === "bunkai:pause") {
             player.pause();
           } else if (msg.type === "bunkai:load" && typeof msg.src === "string") {
-            player.setAttribute("src", msg.src);
+            if (typeof player.loadSecureStream === "function") {
+              void player.loadSecureStream({
+                src: msg.src,
+                prefix: typeof msg.prefix === "string" ? msg.prefix : undefined,
+                metadataUrl: typeof msg.metadata === "string" ? msg.metadata : undefined,
+              });
+            } else {
+              player.setAttribute("src", msg.src);
+            }
           } else if (msg.type === "bunkai:next-config") {
-            player.setNextEpisode(msg.nextSrc || "", msg.nextTitle || "");
+            player.setNextEpisode(msg.nextSrc || "", msg.nextTitle || "", typeof msg.nextPrefix === "string" ? msg.nextPrefix : undefined);
           } else if (msg.type === "bunkai:set-ambient" && typeof msg.enabled === "boolean") {
             player.setAmbientEnabled(msg.enabled);
           } else if (msg.type === "bunkai:set-logo") {
             player.setLogoOverlay(msg.config || null);
-          } else if (msg.type === "bunkai:set-watermark") {
-            player.setWatermark(msg.text || "");
+          } else if (msg.type === "bunkai:set-watermark" && typeof msg.text === "string" && msg.text.trim()) {
+            player.setWatermark(msg.text);
           }
         });
       })();

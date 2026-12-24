@@ -1,4 +1,4 @@
-// Type definitions for bunkai-player 1.0.0
+// Type definitions for bunkai-player 1.2.0
 
 export interface BunkaiChapter {
   id: number;
@@ -129,9 +129,34 @@ export interface BunkaiPlayerOptions {
   watermarkOpacity?: number;
   catalogUrl?: string;
   sessionEndpoint?: string;
+  ticketHeader?: string;
   nextSrc?: string;
   nextTitle?: string;
   analyticsUrl?: string;
+  ambient?: "on" | "off" | "event-only";
+  theaterMode?: "auto" | "event-only";
+  castAppId?: string;
+  castTicket?: string;
+}
+
+export interface SecureStreamConfig {
+  src: string;
+  metadataUrl?: string;
+  prefix?: string;
+  sessionEndpoint?: string;
+  pageTicket?: string;
+  ticketHeader?: string;
+  keyGateway?: string;
+  epKey?: string;
+  gatewayToken?: string;
+  authToken?: string;
+  authHeader?: string;
+  autoplay?: boolean;
+}
+
+export interface EphemeralEcdhClient {
+  privateKey: CryptoKey;
+  clientPubB64: string;
 }
 
 export interface StealthLoaderOptions {
@@ -140,13 +165,19 @@ export interface StealthLoaderOptions {
   authToken?: string;
   gatewayToken?: string;
   epKey?: string;
+  ecdhPrivateKey?: CryptoKey | null;
+  clientPubB64?: string;
   applyAuthToUrl?: (url: string) => string;
   onStealthDetected?: (version?: 1 | 2) => void;
+  needsKeySessionRefresh?: () => boolean;
+  refreshKeySession?: () => Promise<void>;
+  onKeyFetched?: () => void;
 }
 
 export declare class BunkaiPlayerElement extends HTMLElement {
   static observedAttributes: string[];
   load(src: string, metadataUrl?: string): Promise<void>;
+  loadSecureStream(cfg: SecureStreamConfig): Promise<void>;
   play(): Promise<void> | undefined;
   pause(): void;
   togglePlay(): void;
@@ -158,8 +189,12 @@ export declare class BunkaiPlayerElement extends HTMLElement {
   setAspectMode(mode: "fit" | "fill" | "16:9" | "21:9" | "4:3"): void;
   toggleTheater(): void;
   triggerCast(): Promise<void>;
+  disconnectCast(): void;
+  setAudioTrack(idx: number): void;
+  setSubtitleTrack(idx: number, mode?: "off" | "ass" | "vtt" | "pgs"): void;
+  setDualSubtitleTrack(idx: number, mode?: "off" | "ass" | "vtt" | "pgs"): void;
   captureScreenshot(): Promise<void>;
-  setNextEpisode(src: string, title: string): void;
+  setNextEpisode(src: string, title: string, prefix?: string): void;
   setAmbientEnabled(enabled: boolean): void;
   setLogoOverlay(cfg: BunkaiLogoOverlay | null): void;
   setWatermark(text: string): void;
@@ -177,6 +212,20 @@ export declare const BunkaiPlayer: {
 
 export declare function installMseHookGuard(): void;
 export declare function isMseTampered(): boolean;
+export declare function createEphemeralEcdhClient(): Promise<EphemeralEcdhClient>;
+export declare function unsealEcdhSessionPayload(
+  privateKey: CryptoKey,
+  serverPubB64: string,
+  ivB64: string,
+  sealedB64: string,
+  prefix: string
+): Promise<{ ep_key?: string }>;
+export declare function isBnkw3Key(buf: ArrayBuffer): boolean;
+export declare function unwrapKeyBnkw3(
+  buf: ArrayBuffer,
+  privateKey: CryptoKey,
+  prefix: string
+): Promise<ArrayBuffer>;
 export declare function createBunkaiHlsLoader(
   HlsClass: any,
   getOpts?: () => StealthLoaderOptions
@@ -221,10 +270,16 @@ declare global {
         "watermark-opacity"?: string | number;
         "catalog-url"?: string;
         "session-endpoint"?: string;
+        "page-ticket"?: string;
+        "ticket-header"?: string;
         "next-src"?: string;
         "next-title"?: string;
         "analytics-url"?: string;
         theater?: string | boolean;
+        ambient?: "on" | "off" | "event-only" | string;
+        "theater-mode"?: "auto" | "event-only" | string;
+        "cast-app-id"?: string;
+        "cast-ticket"?: string;
         [key: string]: any;
       };
     }
